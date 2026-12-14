@@ -8,7 +8,7 @@ import time
 from rapid_main.config import AppConfig
 from rapid_main.twin import TwinFeed, TwinStore, geometry_from_config
 from rapid_main.twin.model import AxisSample, ChangerReading, Mode, MotionPhase, Provenance, Source, ValueKind
-from rapidpy_common.hardware import HardwareError, MotorSerialClient
+from rapidpy_common.hardware import HardwareError, MotorSerialClient, check_home_travel, motor_status_words
 from rapidpy_common.hardware_safety import HardwareSafetyError
 from rapidpy_common.startup_closeout import describe_pending
 try:
@@ -24,6 +24,29 @@ from .station import AXES, Station, count
 APP_ID = "xyz_control"
 STALE_S = 2.0
 XY = ("x", "y")
+XY_SWITCH_BITS = {"x": (4, 5), "y": (5, 6)}
+
+
+def _status_line(name, client, axis):
+    words, internal = motor_status_words(client, axis)
+    fields = [f"{name.upper()} {axis.port} @{axis.address}", words]
+    if internal is not None:
+        # frmDCMotors checks the lift active-high and both table inputs active-low.
+        if name == "z":
+            fields.append(f"top b4={'hit' if internal & (1 << 4) else 'released'}")
+        elif name in XY:
+            for label, bit in zip(("negative", "home"), XY_SWITCH_BITS[name]):
+                fields.append(f"{label} b{bit}={'released' if internal & (1 << bit) else 'hit'}")
+    try:
+        sample = client.read_telemetry(axis)
+    except Exception as exc:
+        fields.append(f"telemetry unavailable ({exc})")
+    else:
+        fields.extend((f"position={sample.actual_position}", f"target={sample.target_position}",
+                       f"velocity={sample.velocity_1}/{sample.velocity_2}",
+                       f"position error={sample.position_error}",
+                       f"torque={sample.actual_torque if sample.actual_torque is not None else 'n/a'}"))
+    return "  ".join(fields)
 
 
 def exclusive(method):
@@ -83,6 +106,7 @@ class XYZController:
         self.top = False
         self.last_read = None
         self.active = ""
+        self.home_trace = None
         self.fault = ""
         geometry = self.station.geometry if self.station else geometry_from_config(AppConfig(), revision=1)
         self.twin = TwinStore(geometry, Mode.LIVE)
@@ -90,7 +114,27 @@ class XYZController:
                               source_session=APP_ID, provenance=Provenance.LIVE, now=clock)
 
     def _client(self):
-        return MotorSerialClient(config=self.station.motion)
+        # TX and RX are serialized on this client. Match both port and address
+        # so that shared ports and repeated addresses label the right axis.
+        label = ""
+
+        def trace(direction, payload, detail):
+            nonlocal label
+            if self.active != "Homing" or self.home_trace is None:
+                return
+            if direction == "TX":
+                label = ""
+                for name in self.targets:
+                    motor, axis = self._bound(name)
+                    if motor is client and payload.startswith(f"@{axis.address} "):
+                        label = f"{name.upper()} {axis.port}"
+                        break
+            if label and direction in ("TX", "RX", "ERROR"):
+                content = payload.rstrip() if direction != "ERROR" else f"{detail} {payload!r}"
+                self.home_trace(f"{label} {direction} {content}")
+
+        client = MotorSerialClient(config=self.station.motion, trace=trace)
+        return client
 
     @exclusive
     def save_ports(self, ports, addresses):
@@ -267,6 +311,20 @@ class XYZController:
             raise
 
     @exclusive
+    def motor_status(self):
+        """Read-only snapshot. Never refresh motion admission or clear a fault."""
+        if not self.connected or self.active or self._stopping.is_set():
+            raise HardwareError("Connect the motors and wait for the active operation.")
+        lines = []
+        number = self._stop_number
+        with self.motors.store.operation_lease():
+            for name in self.station.axes:
+                if self._stopping.is_set() or self._stop_number != number:
+                    break
+                lines.append(_status_line(name, *self._bound(name)))
+        return lines
+
+    @exclusive
     def arm(self):
         number = self._stop_number
         if not self.connected or self.stale or self.fault or self._stopping.is_set():
@@ -409,7 +467,7 @@ class XYZController:
 
     def _switches(self, name):
         client, axis = self._bound(name)
-        bits = (4, 5) if name == "x" else (5, 6)
+        bits = XY_SWITCH_BITS[name]
         pair = tuple(client.check_internal_status(axis, bit) for bit in bits)
         if any(type(v) is not int for v in pair) or pair not in ((0, 1), (1, 0), (1, 1)):
             raise HardwareError(f"Contradictory or invalid {name.upper()} switches.")
@@ -424,8 +482,10 @@ class XYZController:
             for name in names:
                 self._read()
                 self._clearance()
+                start = self.positions[name]
+                result = None
                 if self._switches(name)[phase] != 0:
-                    if not count(self.positions[name] + distance):
+                    if not count(start + distance):
                         raise HardwareError("XY homing travel would overflow.")
                     client, axis = self._bound(name)
                     self._ready()
@@ -437,6 +497,8 @@ class XYZController:
                 self._read()
                 self._clearance()
                 if self._switches(name)[phase] != 0:
+                    if result is not None:
+                        check_home_travel(client, axis, name.upper(), start, self.positions[name], result.reply)
                     raise HardwareError(f"{name.upper()} did not reach its reference switch.")
             if phase == 0:
                 corner = self.positions.copy()

@@ -68,6 +68,8 @@ class VerifiedCloseout(MotorCloseoutGuard):
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    home_trace = QtCore.Signal(str)
+
     def __init__(self, controller=None, *, layout_path=None):
         super().__init__()
         self.setWindowTitle(TITLE)
@@ -94,6 +96,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._guard.cancelled.connect(self._close_cancelled)
         self.warning = GlassBanner("warning")
         self.console = ConsolePanel()
+        self.home_trace.connect(self._log, Qt.QueuedConnection)
+        self.controller.home_trace = self.home_trace.emit
         self.presenter = TwinPresenter(self.controller.twin.reader, now=self.controller.clock, parent=self)
         self.ports = None
         self.tray = Tray(self.controller.station)
@@ -129,6 +133,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.header = install_glass_shell(
             self, self.workspace, title=TITLE, subtitle="Crosshair · actual     Gold ring · target",
             badge="Bench-untested", banner=[self.safety, self.warning], telemetry_strip=strip, margins=8)
+        self.status_button = button("Motor status", lambda: self._start("Motor status", self.controller.motor_status),
+                                    "compactBtn")
+        self.header.trailing.addWidget(self.status_button)
         self.ports_button = button("Ports", self._ports, "compactBtn")
         self.header.trailing.addWidget(self.ports_button)
         self.header.trailing.addWidget(button("Reset layout", self.workspace.reset, "compactBtn"))
@@ -308,6 +315,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._notice = str(result)
             self._log(self._notice, "error")
         elif label != "Poll":
+            if label == "Motor status":
+                for line in result:
+                    self._log(line)
             self._log(f"{label} complete.")
         if not self._guard.closing and (isinstance(result, Exception) or label != "Poll"):
             self._show_pending()
@@ -515,6 +525,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.connection.setText("Disconnect" if c.motors.bound else
                                 "Connect for recovery" if self.reconnect_for_stop else "Connect")
         self.connection.setEnabled(ready and bool(c.motors.axes))
+        self.status_button.setEnabled(ready and c.connected and not c.active)
         self.arm.setChecked(c.armed)
         self.arm.setEnabled(ready and c.connected and not c.fault and not stale)
         enabled = self.arm.isEnabled() and c.armed
