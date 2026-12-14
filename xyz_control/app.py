@@ -7,6 +7,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from rapid_main.panels.twin_presenter import TwinPresenter
 from rapidpy_common import gui_gc, layout_store
 from rapidpy_common.glass import apply_glassmorphism_theme, install_glass_shell
+from rapidpy_common.hardware import HardwareError
 from rapidpy_common.paths import station_data_directory
 from rapidpy_common.resources import asset_directory
 from rapidpy_common.safety_ui import LifecycleRunner, SafetyBanner, lock_app_instance
@@ -14,6 +15,7 @@ from rapidpy_common.ui import apply_window_bounds_guard, set_app_icon
 from rapidpy_common.widgets import ConsolePanel, GlassBanner, TelemetryStrip
 from rapidpy_common.workspace import CardSpec, CardWorkspace
 
+from .compass import Compass, turn_target
 from .controller import APP_ID, XYZController
 from .graphs import GraphCard
 from .ports import PortsDialog
@@ -263,9 +265,14 @@ class MainWindow(QtWidgets.QMainWindow):
                      header_actions=(self.track,)),
             controls("z", 1), graph("z"), console("z", "right"),
         ], columns=.38, left=.63, right=.73)
+        self.compass = Compass()
+        self.compass.preview.connect(self._preview_turn)
+        self.compass.input.valueChanged.connect(self._turn_edited)
+        self.compass.dial.cancel.connect(self.cancel)
         add("turn", "Rotator", [
-            controls("turn", 0), console("turn"), graph("turn"),
-        ], columns=.38, left=.36)
+            CardSpec("compass", "Turn angle", self.compass, ("left", 0), min_width=455, min_height=310),
+            controls("turn", 1), graph("turn"), console("turn", "right"),
+        ], columns=.47, left=.69, right=.69)
         self.home_xy = self.controls["xy"].home
         self.home_z = self.controls["z"].home
         self.turn_zero = self.controls["turn"].home
@@ -275,13 +282,34 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.tabs.currentWidget()
 
     def _restore_layout(self):
-        record = layout_store.load_tabbed_layout(self.layout_path, self.workspaces)
+        record = layout_store.load_tabbed_layout(self.layout_path, self.workspaces, upgrade=self._add_compass)
         if record:
             for key, space in self.workspaces.items():
                 space.restore(record["workspaces"][key])
             self.tabs.setCurrentWidget(self.workspaces[record["selected"]])
         layout_store.restore_window_geometry(self, record, (1260, 830))
         self.tabs.currentChanged.connect(self._tab_changed)
+
+    def _add_compass(self, states):
+        """Upgrade the three-card Rotator in memory before strict layout validation."""
+        turn = states["turn"]
+        if not isinstance(turn, dict):
+            return
+        slots, collapsed = turn.get("slots"), turn.get("collapsed")
+        if (not isinstance(slots, dict) or not isinstance(collapsed, dict)
+                or collapsed.keys() != {"turn", "controls", "console"}):
+            return
+        for column in slots.values():
+            if isinstance(column, list) and len(column) == 1:
+                column.insert(0, "compass")
+                collapsed["compass"] = False
+                break
+        # Follow the new defaults for stations still using the original arrangement.
+        space = self.workspaces["turn"]
+        if (slots == {"left": ["controls", "console"], "right": ["compass", "turn"]}
+                and turn.get("splits") == dict(columns=.38, left=.36, right=.64)):
+            turn["slots"] = {side: keys.copy() for side, keys in space.default_slots.items()}
+            turn["splits"] = space.default_splits.copy()
 
     def _tab_changed(self, index):
         self.cancel()
@@ -329,6 +357,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _configured(self):
         axes = self.controller.motors.axes
+        self.compass.configure(self.controller.station)
         self.xy_available = {"x", "y"} <= axes.keys()
         self.tray.setEnabled(self.xy_available)
         self.cutaway.setEnabled("z" in axes)
@@ -479,6 +508,23 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self._busy() and self.controller.connected and not self.controller.fault:
             self._start("Poll", self.controller.poll)
 
+    def _turn_edited(self):
+        if "turn" in self.ghost and not self.compass.dial.dragging:
+            self.cancel()
+
+    def _preview_turn(self, angle):
+        c = self.controller
+        if (self._blocked() or c.active or not c.connected or c.stale or c.fault
+                or "turn" not in c.homed or c.positions.get("turn") is None or not self.compass.scale):
+            return
+        target = turn_target(angle, self.compass.scale)
+        try:
+            c.check_target_limit("turn", target)
+        except HardwareError as exc:
+            self._refused(str(exc))
+            return
+        self.preview({"turn": target}, f"{angle:.1f}°")
+
     def preview(self, target, label):
         if self._guard.closing or self._stopping or self.controller.active:
             return
@@ -486,7 +532,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._notice = ""
         self.ghost = target.copy()
         values = "   ".join(f"{k.upper()} {v}" for k, v in target.items())
-        panel = self.controls["z" if "z" in target else "xy"]
+        panel = self.controls["turn" if "turn" in target else "z" if "z" in target else "xy"]
         panel.summary.setText(f"{label}   ·   {values}")
         panel.move_button.setText("Confirm XY move" if label == "Free XY" else "Move")
         self.refresh()
@@ -496,6 +542,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.confirm_home = ""
         self.tray.origin = None
         self.cutaway.dragging = self.tray.dragging = False
+        self.compass.dial.dragging = False
         for panel in self.controls.values():
             panel.summary.setText("No pending target")
             panel.move_button.setText("Move")
@@ -503,7 +550,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.refresh()
 
     def commit(self):
-        if self._blocked() or self.cutaway.dragging or self.tray.dragging:
+        if self._blocked() or self.cutaway.dragging or self.tray.dragging or self.compass.dial.dragging:
             return
         if not self.controller.armed:
             self._notice = "Motion armed must be on before committing a target."
@@ -611,6 +658,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.header.set_status(status, "error" if c.fault else "active" if c.armed else "neutral")
             self._last_status = status
         ready = not self._blocked() and self.ports is None and not self._live_owner
+        self.compass.track(positions.get("turn"), targets.get("turn"),
+                           connected=self._job != "Disconnect" and c.connected,
+                           zeroed="turn" in c.homed, moving=bool(c.active and "turn" in c.targets),
+                           ready=ready and not stale and not c.fault and not c.active, now=c.clock())
         self.ports_button.setEnabled(ready and not c.motors.bound and not c.motors.is_holding()
                                      and c.settings is not None)
         self.connection.setText("Disconnect" if c.motors.bound else

@@ -436,12 +436,16 @@ class XYZController:
         if set(targets) - self.homed:
             raise HardwareError("Requested axis is not homed.")
         for name, target in targets.items():
-            low, high = self.station.limits[name]
-            if not count(target) or not low <= target <= high:
-                raise HardwareError(f"{name.upper()} target outside soft limits [{low}, {high}].")
+            self.check_target_limit(name, target)
         if "z" in targets and targets["z"] < 0:
             if not set(XY) <= self.homed or self.station.observed_slot(self.positions) is None:
                 raise HardwareError("Below-top Z requires XY homed and aligned over one calibrated hole.")
+
+    def check_target_limit(self, name, target):
+        """Shared by previews and motion validation. Does not authorize motion."""
+        low, high = self.station.limits[name]
+        if not count(target) or not low <= target <= high:
+            raise HardwareError(f"{name.upper()} target outside soft limits [{low}, {high}].")
 
     def _run(self, label, targets, operation, **parameters):
         self._ready()
