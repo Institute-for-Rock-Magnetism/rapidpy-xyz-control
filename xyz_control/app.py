@@ -75,6 +75,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.layout_path = layout_path or station_data_directory("xyz_control") / "layout.json"
         self.ghost = {}
         self._job = ""
+        self._queued = None  # one operator action waiting for the background poll
+        self.ask_home_all = self._ask_home_all
         self._stopping = False
         self._notice = ""
         self._last = {}
@@ -273,9 +275,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.console.append_line(message, level)
 
     def _busy(self):
+        """Any worker job, including the background position poll."""
         return bool(self._job or self._stopping or self._guard.closing)
 
+    def _blocked(self):
+        """An operator action is running or waiting. The poll alone never blocks the controls."""
+        return bool((self._job and self._job != "Poll") or self._queued
+                    or self._stopping or self._guard.closing)
+
     def _start(self, label, operation):
+        if label != "Poll" and self._job == "Poll" and not self._blocked():
+            # Polls run twice a second; run the operator's action as soon as
+            # this one returns instead of dropping the click.
+            self._queued = (label, operation)
+            self.refresh()
+            return
         if self._busy():
             return
         self._job = label
@@ -287,6 +301,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _finished(self, result):
         label, self._job = self._job, ""
+        queued, self._queued = self._queued, None
         if isinstance(result, Exception):
             self._notice = str(result)
             self._log(self._notice, "error")
@@ -294,7 +309,38 @@ class MainWindow(QtWidgets.QMainWindow):
             self._log(f"{label} complete.")
         if not self._guard.closing and (isinstance(result, Exception) or label != "Poll"):
             self._show_pending()
+        if label == "Connect" and not isinstance(result, Exception):
+            QtCore.QTimer.singleShot(0, self, self._offer_home_all)
+        if queued and not self._guard.closing and not self._stopping:
+            self._start(*queued)
+            return
         self.refresh()
+
+    def _offer_home_all(self):
+        c = self.controller
+        missing = [name for name, hit in c.home_switches.items() if not hit]
+        if not missing or self._blocked() or not c.connected or c.fault or self._guard.closing:
+            return
+        if self.ask_home_all(missing):
+            self.cancel()
+            self._start("Home all", c.home_all)
+
+    def _ask_home_all(self, missing):
+        names = {"z": "Z top switch", "x": "X home switch", "y": "Y home switch"}
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Question)
+        box.setWindowTitle("Home all axes?")
+        box.setText("Not hit: " + ", ".join(names[name] for name in missing) + ".")
+        box.setInformativeText(
+            "Home all axes now? Motion is armed, Z rises to its top switch, then X and Y "
+            "run to their switches.\n\nCheck that the rod is empty and the path is clear. "
+            "STOP ALL stays available.")
+        home = box.addButton("Home all", QtWidgets.QMessageBox.AcceptRole)
+        later = box.addButton("Not now", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(later)
+        box.setEscapeButton(later)
+        box.exec()
+        return box.clickedButton() is home
 
     def _connect(self):
         if self.ports is not None:
@@ -311,6 +357,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if checked:
             self._start("Arm motion", self.controller.arm)
         else:
+            self._queued = None
             self.controller.disarm()
             self.cancel()
             self.refresh()
@@ -351,7 +398,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.refresh()
 
     def commit(self):
-        if self._busy() or self.cutaway.dragging or self.tray.dragging:
+        if self._blocked() or self.cutaway.dragging or self.tray.dragging:
             return
         if not self.controller.armed:
             self._notice = "Motion armed must be on before committing a target."
@@ -393,6 +440,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def stop(self):
         if not self._stopping:
             self._stopping = True
+            self._queued = None
             self.controller.request_stop()
             self.cancel()
             self._log("Stop requested on all axes.", "warn")
@@ -459,7 +507,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if status != self._last_status:
             self.header.set_status(status, "error" if c.fault else "active" if c.armed else "neutral")
             self._last_status = status
-        ready = not self._busy() and self.ports is None
+        ready = not self._blocked() and self.ports is None
         self.ports_button.setEnabled(ready and not c.motors.bound and not c.motors.is_holding()
                                      and c.settings is not None)
         self.connection.setText("Disconnect" if c.motors.bound else

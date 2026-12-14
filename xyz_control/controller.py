@@ -76,6 +76,7 @@ class XYZController:
         self._arm_lock = Lock()
         self._stop_number = 0
         self.homed = set()
+        self.home_switches = {}  # axis -> home switch hit, read once at connect
         self.positions = {}
         self.targets = {}
         self.load_counts = None
@@ -157,16 +158,39 @@ class XYZController:
                 client.set_position_observer(self._in_motion)
             self.motors.verify_connections()
             self._read()
+            self.home_switches = self._home_switch_state()
         except Exception:
             self.motors.disconnect(self.motors.bound)
             raise
         self.fault = ""
+
+    def _home_switch_state(self):
+        """Which reference switches are hit now: Z top, and X/Y at their home switch."""
+        state = {"z": self.top} if "z" in self.motors.axes else {}
+        for name in XY:
+            if name in self.motors.axes:
+                try:
+                    state[name] = self._switches(name) == (1, 0)
+                except HardwareError:
+                    state[name] = False
+        return state
+
+    def home_all(self):
+        """Operator-confirmed startup reference: arm, Z to its top switch, then X and Y."""
+        self.poll()
+        if not self.armed:
+            self.arm()
+        if "z" in self.motors.axes:
+            self.home("z")
+        if set(XY) & self.motors.axes.keys():
+            self.home("xy", confirmed=True)
 
     def _invalidate(self):
         self._cancel.set()
         self.last_read = None
         self.load_counts = None
         self.homed.clear()
+        self.home_switches = {}
         self.targets = {}
 
     @exclusive
