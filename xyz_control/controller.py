@@ -1,5 +1,6 @@
 """Single command lane, independent priority halt, and verified motor closeout."""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import wraps
 from threading import Event, Lock
 import time
@@ -17,6 +18,7 @@ except ModuleNotFoundError as exc:
         raise
     from dc_motor_control.dc_motor_control.motor_safety import MotorSafety
 
+from .settings import load_settings
 from .station import AXES, Station, count
 
 APP_ID = "xyz_control"
@@ -52,14 +54,20 @@ class StationMotors(MotorSafety):
 class XYZController:
     def __init__(self, *, path=None, store=None, client_factory=None, clock=time.monotonic):
         self.clock = clock
+        self.profile_path = path
+        self.rapid = AppConfig.load(path)
+        self.settings = None
+        self.import_notes = []
         self.station = None
         self.problem = ""
         try:
-            self.station = Station.load(path)
+            self.settings, self.import_notes = load_settings()
+            self.station = Station.from_config(self.settings, self.rapid)
         except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError) as exc:
-            self.problem = (f"Not configured. {exc} Check COM Port Mapper / RAPID Settings "
-                            "and reopen XYZ Control.")
+            self.problem = f"Not configured. {exc} Check Ports and XYZ settings."
         axes = self.station.axes if self.station else {}
+        if self.station and not axes:
+            self.problem = "Not configured. Choose a motor in Ports and save."
         self.motors = StationMotors(APP_ID, axes, store=store, client_factory=client_factory or self._client)
         self._lane = Lock()
         self._cancel = Event()
@@ -70,6 +78,7 @@ class XYZController:
         self.homed = set()
         self.positions = {}
         self.targets = {}
+        self.load_counts = None
         self.top = False
         self.last_read = None
         self.active = ""
@@ -82,11 +91,25 @@ class XYZController:
     def _client(self):
         return MotorSerialClient(config=self.station.motion)
 
+    @exclusive
+    def save_ports(self, ports, addresses):
+        if self.motors.bound or self.motors.is_holding() or self._stopping.is_set():
+            raise HardwareError("Disconnect before editing ports.")
+        if self.settings is None:
+            raise HardwareError(self.problem)
+        settings = replace(self.settings, ports=ports.copy(), addresses=addresses.copy())
+        station = Station.from_config(settings, self.rapid)
+        settings.save()
+        self.settings, self.station = settings, station
+        self.motors.axes = station.axes
+        self.problem = "" if station.axes else "Not configured. Choose a motor in Ports and save."
+        self._reset_display()
+
     @property
     def connected(self):
         bound = self.motors.bound.copy()
         clients = self.motors.clients.copy()
-        return (bound.keys() == AXES.keys()
+        return (bool(bound) and bound.keys() == self.motors.axes.keys()
                 and all(a.port in clients and clients[a.port].is_connected for a in bound.values()))
 
     @property
@@ -111,7 +134,7 @@ class XYZController:
             return "Disconnected"
         if self.stale:
             return "Stale reading"
-        return "Idle" if self.homed == AXES.keys() else "Not homed"
+        return "Idle" if self.homed == self.motors.axes.keys() else "Not homed"
 
     def pending(self):
         return describe_pending(APP_ID, self.motors.store)
@@ -122,7 +145,7 @@ class XYZController:
 
     @exclusive
     def connect(self):
-        if not self.station:
+        if self.problem:
             raise HardwareError(self.problem)
         if self.motors.bound:
             raise HardwareError("Disconnect the existing motors first.")
@@ -142,6 +165,7 @@ class XYZController:
     def _invalidate(self):
         self._cancel.set()
         self.last_read = None
+        self.load_counts = None
         self.homed.clear()
         self.targets = {}
 
@@ -149,6 +173,9 @@ class XYZController:
     def disconnect(self):
         self._invalidate()
         self.motors.disconnect(self.motors.bound)
+        self._reset_display()
+
+    def _reset_display(self):
         self.positions = {}
         self.fault = ""
         self.top = False
@@ -185,19 +212,21 @@ class XYZController:
 
     def _read(self):
         if not self.connected:
-            raise HardwareError("Connect all four motors.")
+            raise HardwareError("Connect the configured motors.")
         start = self.clock()
         positions = {}
-        for name in AXES:
+        for name in self.station.axes:
             client, axis = self._bound(name)
             position, velocity = client.read_registers(axis, (1, 7))
             if not count(position) or not count(velocity) or velocity != 0:
                 raise HardwareError(f"{axis.name} is moving or its telemetry is invalid.")
             positions[name] = position
-        client, axis = self._bound("z")
-        switch = client.check_internal_status(axis, 4)
-        if type(switch) is not int or switch not in (0, 1):
-            raise HardwareError("Invalid lift top switch.")
+        switch = 0
+        if "z" in positions:
+            client, axis = self._bound("z")
+            switch = client.check_internal_status(axis, 4)
+            if type(switch) is not int or switch not in (0, 1):
+                raise HardwareError("Invalid lift top switch.")
         if self.clock() - start >= STALE_S:
             raise HardwareError("Stale reading during motor scan.")
         self.positions, self.top, self.last_read = positions, switch == 1, start
@@ -271,6 +300,8 @@ class XYZController:
             raise HardwareError("Stale reading. Wait for fresh motor positions.")
 
     def _clearance(self):
+        if "z" not in self.motors.axes:
+            raise HardwareError("Z is not configured. XY requires verified lift clearance. Enable Z in Ports.")
         if ("z" not in self.homed or not self.top
                 or abs(self.positions["z"]) > min(150, abs(self.station.motion.sample_bottom) * .1)):
             raise HardwareError("XY requires a homed lift at clearance with the top switch active.")
@@ -279,14 +310,16 @@ class XYZController:
         self._ready()
         if not targets or not (set(targets) <= set(XY) or set(targets) in ({"z"}, {"turn"})):
             raise HardwareError("Select XY, Z or turn separately.")
+        if set(targets) - self.motors.axes.keys():
+            raise HardwareError("Requested axis is not configured. Check Ports.")
+        if set(targets) & set(XY):
+            self._clearance()
         if set(targets) - self.homed:
             raise HardwareError("Requested axis is not homed.")
         for name, target in targets.items():
             low, high = self.station.limits[name]
             if not count(target) or not low <= target <= high:
                 raise HardwareError(f"{name.upper()} target outside soft limits [{low}, {high}].")
-        if set(targets) & set(XY):
-            self._clearance()
         if "z" in targets and targets["z"] < 0:
             if not set(XY) <= self.homed or self.station.observed_slot(self.positions) is None:
                 raise HardwareError("Below-top Z requires XY homed and aligned over one calibrated hole.")
@@ -301,7 +334,7 @@ class XYZController:
                 self._read()  # second admission check under the journal's operation lease
                 self._ready()
                 operation()
-            self.motors.run_motion(label, tuple(AXES), checked, self._cancel,
+            self.motors.run_motion(label, tuple(self.station.axes), checked, self._cancel,
                                    targets=targets, **parameters)
         except Exception as exc:
             if self.armed:
@@ -320,7 +353,7 @@ class XYZController:
         self._validate(targets)
         motion = self.station.motion
         speeds = dict(x=motion.changer_speed, y=motion.changer_speed,
-                      z=motion.lift_speed_slow, turn=motion.turner_speed)
+                      z=self.settings.z_velocity_raw, turn=motion.turner_speed)
 
         def execute():
             if jog_start is not None and self.positions[next(iter(targets))] != jog_start:
@@ -345,6 +378,8 @@ class XYZController:
         self._ready()
         if not count(delta) or name not in AXES:
             raise HardwareError("Invalid jog.")
+        if name not in self.motors.axes:
+            raise HardwareError("Requested axis is not configured. Check Ports.")
         start = self.positions[name]
         self._move({name: start + delta}, jog_start=start)
 
@@ -356,12 +391,13 @@ class XYZController:
             raise HardwareError(f"Contradictory or invalid {name.upper()} switches.")
         return pair
 
-    def _home_xy(self):
+    def _home_xy(self, names):
         motion = self.station.motion
+        self.load_counts = None
         # Changer's two switch passes, one axis at a time, with independent
         # stationary and lift clearance checks before each new dispatch.
         for phase, distance in enumerate((motion.xy_neg_homing_distance, motion.xy_pos_homing_distance)):
-            for name in XY:
+            for name in names:
                 self._read()
                 self._clearance()
                 if self._switches(name)[phase] != 0:
@@ -378,32 +414,43 @@ class XYZController:
                 self._clearance()
                 if self._switches(name)[phase] != 0:
                     raise HardwareError(f"{name.upper()} did not reach its reference switch.")
-        for name in XY:
+            if phase == 0:
+                corner = self.positions.copy()
+        # The old LOAD corner is a pair of switches, not XY home. Translate
+        # this homing pass's measurements into the newly zeroed coordinates.
+        offsets = {name: corner[name] - self.positions[name] for name in names}
+        for name in names:
             self._ready()
             client, axis = self._bound(name)
             client.zero_target_pos(axis)
         self._read()
         self._clearance()
         for name, expected in zip(XY, self.station.table.xy_home):
+            if name not in names:
+                continue
             if (self._switches(name) != (1, 0)
                     or abs(self.positions[name] - expected) > abs(motion.one_step) * .02):
                 raise HardwareError("XY switches or counts disagree with calibrated home.")
+        if names == XY:
+            self.load_counts = offsets
 
     @exclusive
     def home(self, name, *, confirmed=False):
         self._ready()
         if name not in ("xy", "z", "turn"):
             raise HardwareError("Unknown reference.")
+        names = tuple(k for k in XY if k in self.motors.axes) if name == "xy" else (name,)
+        if not names or set(names) - self.motors.axes.keys():
+            raise HardwareError("Requested axis is not configured. Check Ports.")
         if name == "xy":
             self._clearance()
         if name != "z" and confirmed is not True:
             raise HardwareError("Confirm the empty rod or physical turn reference first.")
-        names = XY if name == "xy" else (name,)
         self.homed.difference_update(names)
 
         def reference():
             if name == "xy":
-                self._home_xy()
+                self._home_xy(names)
             elif name == "z":
                 client, axis = self._bound(name)
                 result = client.home_to_top(axis)

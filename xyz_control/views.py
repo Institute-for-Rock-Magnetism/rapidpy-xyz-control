@@ -1,10 +1,15 @@
-"""Input and target overlays for the same two surfaces RAPID main displays."""
+"""XYZ interactions on the shared changer deck and RAPID cutaway."""
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from rapid_main.panels.twin_cutaway import ChangerInsetWidget, TwinCutawayWidget
+from rapid_main.panels.twin_cutaway import TwinCutawayWidget
 from rapid_main.twin.model import Axis
 from rapidpy_common.tokens import TOKENS
+
+try:
+    from changer_xy_control.stage_scene import StageScene
+except ModuleNotFoundError:
+    from changer_xy_control.changer_xy_control.stage_scene import StageScene
 
 Qt = QtCore.Qt
 Point = QtCore.QPointF
@@ -21,102 +26,123 @@ def marker(painter, point, radius, *, ghost=False):
     painter.drawLine(point + Point(0, -radius), point + Point(0, radius))
 
 
-class Tray(ChangerInsetWidget):
+class Tray(StageScene):
     preview = QtCore.Signal(dict, str)
     commit = QtCore.Signal()
     cancel = QtCore.Signal()
+    refused = QtCore.Signal(str)
 
-    def __init__(self, presenter, station):
-        super().__init__(presenter)
-        self.station = station
-        self.setMaximumSize(4096, 4096)
-        self.setMinimumSize(206, 250)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+    def __init__(self, station):
+        super().__init__(1, 100)
+        self.actual = self.target = self.origin = self.load = None
+        self.dragging = self.moving = False
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setToolTip("Click a slot to preview. Double-click to move. Drag the solid marker for free XY.")
-        self.centers = {}
-        self.radius = 0.
-        self.actual = self.target = self.origin = None
-        self.dragging = False
-        self.transform = QtGui.QTransform()
-        if station:
-            # Fit orientation and pitch only. Each cell is painted at its exact
-            # calibrated counts, and slot commands always use the original pair.
-            slots = [s for s in station.geometry.changer.slots if s.logical_xy is not None]
-            raw = np.array([(*s.raw_xy, 1) for s in slots], dtype=float).reshape(-1, 3)
-            grid = np.array([s.logical_xy for s in slots], dtype=float).reshape(-1, 2)
+        self.holeSelected.connect(self.select)
+        self.holeActivated.connect(self.activate)
+        self.specialTargetSelected.connect(self.select)
+        self.specialTargetActivated.connect(self.activate)
+        self.configure(station)
+
+    def configure(self, station):
+        self.station = station
+        cups = {i: (x, y) for i, x, y in station.table.xy_positions} if station else {}
+        self.set_calibrations(cups)
+        self.set_target_hole(None)
+        self.fit = None
+        if len(cups) == 100:
+            # Only free drags and between-cup readbacks use a fit. Cup
+            # commands and rings use the exact saved pair and engraved centre.
+            raw = np.array([(*xy, 1) for xy in cups.values()], dtype=float)
+            grid = np.array([self._logical_positions[i].toTuple() for i in cups])
             fit, _, rank, _ = np.linalg.lstsq(raw, grid, rcond=None)
             if rank == 3 and np.linalg.matrix_rank(fit[:2]) == 2:
-                self.project = fit[:2]
-            else:
-                # A sparse calibration can still be plotted in raw X/Y.
-                self.project = np.eye(2) / abs(station.motion.one_step)
+                self.fit = fit
 
-    def _tray_layout(self, grid_rect, geom):
-        points = np.array([s.raw_xy for s in geom.slots]) @ self.project
-        low, high = points.min(axis=0), points.max(axis=0)
-        width, height = high - low + 1.2
-        pitch = min(grid_rect.width() / width, grid_rect.height() / height)
-        cx, cy = (high + low) / 2
-        (a, b), (c, d) = self.project * pitch
-        self.transform = QtGui.QTransform(a, -b, c, -d, grid_rect.center().x() - cx * pitch,
-                                           grid_rect.center().y() + cy * pitch)
-        self.centers = {s.number: self.transform.map(Point(*s.raw_xy)) for s in geom.slots}
-        self.radius = max(3., min(24., pitch * .38))
-        return pitch, self.radius, self.centers
+    @property
+    def centers(self):
+        return self._hole_centers()
+
+    def transform(self):
+        rect, scale = self._layout_rect()
+        (a, b), (c, d), (x, y) = self.fit * scale
+        return QtGui.QTransform(a, b, c, d, rect.left() + x - self._min_x * scale,
+                                rect.top() + y - self._min_y * scale)
 
     def point(self, values):
-        if values and "x" in values and "y" in values:
-            return self.transform.map(Point(values["x"], values["y"]))
+        if values and {"x", "y"} <= values.keys():
+            if values == self.load:
+                return self._loading_cup_center()
+            slot = self.station.observed_slot(values)
+            if slot is not None:
+                return self.centers[slot]
+            if self.fit is not None:
+                point = self.transform().map(Point(values["x"], values["y"]))
+                rect = self._layout_rect()[0]
+                return Point(min(max(point.x(), rect.left()), rect.right()),
+                             min(max(point.y(), rect.top()), rect.bottom()))
         return None
+
+    def _current_marker_point(self):
+        return self.point(self.actual)
+
+    def track(self, positions, targets, load, moving):
+        self.load = load
+        self.actual = {k: positions[k] for k in ("x", "y") if k in positions}
+        self.target = ({**self.actual, **targets} if {"x", "y"} & targets.keys() else None)
+        self.moving = moving
+        self.set_current_xy(positions.get("x"), positions.get("y"))
+        self.set_loading_position_active(self.actual == load)
+        self.set_current_hole(self.station.observed_slot(positions) if self.station else None)
+        slot = self.station.observed_slot(self.target) if self.target and self.station else None
+        self.set_target_hole(slot)
+        if load and self.target == load:
+            self.set_special_target(self.LOAD_TARGET)
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if not self.centers or self._presenter.unavailable:
-            return
         with QtGui.QPainter(self) as painter:
             painter.setRenderHint(QtGui.QPainter.Antialiasing)
-            font = painter.font()
-            font.setPixelSize(max(8, min(13, int(self.radius))))
-            painter.setFont(font)
-            for slot, pt in self.centers.items():
-                empty = slot == self.station.table.hole_slot
-                painter.setPen(QtGui.QColor(TOKENS.accent_contrast if empty else TOKENS.text))
-                painter.drawText(QtCore.QRectF(pt.x()-15, pt.y()-10, 30, 20), Qt.AlignCenter, str(slot))
-            for values, ghost in ((self.actual, False), (self.target, True)):
-                pt = self.point(values)
+            if self.moving and (pt := self.point(self.actual)) is not None:
+                painter.setPen(QtGui.QPen(QtGui.QColor(TOKENS.accent), 2, Qt.DashLine))
+                painter.drawEllipse(pt, self._cup_radius()+8, self._cup_radius()+8)
+            if self._target_hole is None and self._special_target is None:
+                pt = self.point(self.target)
                 if pt is not None:
-                    marker(painter, pt, self.radius + (5 if ghost else 2), ghost=ghost)
+                    marker(painter, pt, self._cup_radius()+4, ghost=True)
 
-    def _select(self, point):
-        for slot, center in self.centers.items():
-            if QtCore.QLineF(center, point).length() <= self.radius + 1:
-                label = "Empty hole" if self.station.table.is_empty(slot) else "Slot"
-                self.preview.emit(self.station.target(slot), f"{label} {slot}")
-                return True
-        return False
+    def select(self, hole):
+        if hole == self.LOAD_TARGET:
+            if self.load is None:
+                self.refused.emit("Home XY to measure the LOAD switches first.")
+                return
+            self.preview.emit(self.load, "LOAD")
+        else:
+            slot = self.CENTER_DROP_HOLE if hole == self.CENTER_TARGET else hole
+            self.preview.emit(self.station.target(slot), f"Cup {slot}")
+
+    def activate(self, hole):
+        if hole != self.LOAD_TARGET or self.load is not None:
+            self.commit.emit()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.RightButton:
             self.cancel.emit()
-        elif event.button() == Qt.LeftButton and self.centers and not self._presenter.unavailable:
-            pos = event.position()
-            actual = self.point(self.actual)
-            if actual is not None and (pos - actual).manhattanLength() <= self.radius + 6:
-                self.origin = pos
-            else:
-                self._select(pos)
+            return
+        actual = self.point(self.actual)
+        if (event.button() == Qt.LeftButton and actual is not None and self.fit is not None
+                and (event.position() - actual).manhattanLength() <= self._cup_radius() + 3):
+            self.origin = event.position()
+        super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event):
         self.origin = None
-        if event.button() == Qt.LeftButton and not self._presenter.unavailable and self._select(event.position()):
-            self.commit.emit()
+        super().mouseDoubleClickEvent(event)
 
     def _drag(self, pos):
         if (pos - self.origin).manhattanLength() >= QtWidgets.QApplication.startDragDistance():
             self.dragging = True
         if self.dragging:
-            inverse, valid = self.transform.inverted()
+            inverse, valid = self.transform().inverted()
             if valid:
                 raw = inverse.map(pos)
                 self.preview.emit({"x": round(raw.x()), "y": round(raw.y())}, "Free XY")
@@ -124,12 +150,14 @@ class Tray(ChangerInsetWidget):
     def mouseMoveEvent(self, event):
         if self.origin is not None:
             self._drag(event.position())
+        else:
+            special = self._special_target_at(event.position())
+            label = "LOAD" if special == self.LOAD_TARGET else f"Cup {self._nearest_hole(event.position())}"
+            self.setToolTip(f"{label} - click to preview, double-click to move")
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.origin is not None:
             self._drag(event.position())
-            if not self.dragging:
-                self._select(event.position())
             self.origin = None
             self.dragging = False
 
@@ -146,10 +174,18 @@ class Cutaway(TwinCutawayWidget):
         self.setToolTip("Drag the lift. Nudge with ↑ / ↓ or wheel. Enter commits, Esc cancels.")
         self.actual = self.target = None
         self.dragging = False
+        self.configure(station)
+
+    def configure(self, station):
         self.station = station
         if station:
             self.scale = next(a.unit_per_count for a in station.geometry.axes if a.axis == Axis.LIFT)
             self.stops = {0: "Top"}
+            z = station.settings
+            for raw, label in ((z.pickup_raw, "Pickup"), (z.dropoff_raw, "Dropoff"),
+                               (z.target_raw, "Target"), (z.susceptibility_meter_raw, "Susceptibility")):
+                if self.in_range(raw):
+                    self.stops.setdefault(raw, label)
             for st in station.geometry.stations:
                 if st.enabled and st.center_raw is not None and self.in_range(st.center_raw):
                     self.stops.setdefault(st.center_raw, st.kind.name.replace("_", " "))

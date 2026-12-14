@@ -15,7 +15,8 @@ from rapidpy_common.widgets import ConsolePanel, GlassBanner, TelemetryStrip
 from rapidpy_common.workspace import CardSpec, CardWorkspace
 
 from .controller import XYZController
-from .station import AXES
+from .ports import PortsDialog
+from .station import AXES, conflicts
 from .views import Cutaway, Tray
 
 try:
@@ -44,10 +45,13 @@ class TwinPanel(QtWidgets.QWidget):
         self.views = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.LeftToRight, self)
         self.views.setContentsMargins(6, 4, 6, 6)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        box = QtWidgets.QBoxLayout
-        self.views.setDirection(box.TopToBottom if self.width() < 530 else box.LeftToRight)
+    def eventFilter(self, watched, event):
+        # A horizontal layout has a minimum width wider than a narrow card.
+        # Observe the viewport, which can shrink past that minimum.
+        if event.type() == QtCore.QEvent.Resize:
+            box = QtWidgets.QBoxLayout
+            self.views.setDirection(box.TopToBottom if watched.width() < 600 else box.LeftToRight)
+        return super().eventFilter(watched, event)
 
 
 class VerifiedCloseout(MotorCloseoutGuard):
@@ -88,7 +92,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.warning = GlassBanner("warning")
         self.console = ConsolePanel()
         self.presenter = TwinPresenter(self.controller.twin.reader, now=self.controller.clock, parent=self)
-        self.tray = Tray(self.presenter, self.controller.station)
+        self.ports = None
+        self.tray = Tray(self.controller.station)
+        self.tray.refused.connect(self._refused)
         self.cutaway = Cutaway(self.presenter, self.controller.station)
         self.twins = TwinPanel()
         for surface in (self.tray, self.cutaway):
@@ -106,6 +112,7 @@ class MainWindow(QtWidgets.QMainWindow):
             CardSpec("console", "Console", self.console, ("right", 1), min_height=140,
                      header_actions=self.console.header_actions(), scrollable=False),
         ], default_splits={"columns": .62, "right": .69}, collapsible_side=False)
+        self.workspace.cards["twins"].body.viewport().installEventFilter(self.twins)
         strip = TelemetryStrip()
         self.connection = button("Connect", self._connect)
         self.arm = QtWidgets.QCheckBox("Motion armed")
@@ -117,8 +124,10 @@ class MainWindow(QtWidgets.QMainWindow):
         for widget in (self.connection, self.arm, self.stop_button):
             strip.add_safety_action(widget)
         self.header = install_glass_shell(
-            self, self.workspace, title=TITLE, subtitle="Solid marker = actual   ·   Dashed marker = target",
+            self, self.workspace, title=TITLE, subtitle="Crosshair · actual     Gold ring · target",
             badge="Bench-untested", banner=[self.safety, self.warning], telemetry_strip=strip, margins=8)
+        self.ports_button = button("Ports", self._ports, "compactBtn")
+        self.header.trailing.addWidget(self.ports_button)
         self.header.trailing.addWidget(button("Reset layout", self.workspace.reset, "compactBtn"))
         self.escape = QtGui.QShortcut(Qt.Key_Escape, self)
         self.escape.activated.connect(self.cancel)
@@ -135,11 +144,60 @@ class MainWindow(QtWidgets.QMainWindow):
         self.display_timer.timeout.connect(self.refresh)
         self.display_timer.start()
         self._log("Bench-untested. Confirm the station map and travel limits before connecting.", "warn")
+        for line in self.controller.import_notes:
+            self._log(line, "warn")
+        self._configured()
+        self._show_pending()
+        self.refresh()
+
+    def _show_pending(self):
+        status = self.controller.pending()
+        self.safety.show_status(status)
+        self.reconnect_for_stop = status.kind == "own" and not self.controller.motors.bound
+        if self.reconnect_for_stop:
+            self.safety.recover_button.hide()
+            self.safety.label.setText("Unfinished XYZ operation. Connect for recovery to verify a stop "
+                                      "on the original ports. Motion will remain disarmed.")
+
+    def _ports(self):
+        if self._busy() or self.controller.motors.bound or self.ports is not None:
+            return
+        self.ports = PortsDialog(self.controller, self)
+        self.ports.finished.connect(self._ports_finished)
+        self.ports.show()
+        self.refresh()
+
+    def _ports_finished(self, result):
+        self.ports.deleteLater()
+        self.ports = None
+        if result:
+            self.cancel()
+            self._notice = ""
+            self.tray.configure(self.controller.station)
+            self.cutaway.configure(self.controller.station)
+            self._log("XYZ ports saved. Review the bindings before connecting.")
+            self._configured()
+        self.refresh()
+
+    def _configured(self):
+        axes = self.controller.motors.axes
+        self.xy_available = {"x", "y"} <= axes.keys()
+        xy = "".join(k.upper() for k in ("x", "y") if k in axes)
+        self.home_xy.setText(f"Home {xy or 'XY'}")
+        self.tray.setEnabled(self.xy_available)
+        self.cutaway.setEnabled("z" in axes)
+        self.axis.clear()
+        for name in axes:
+            self.axis.addItem(name.title() if name == "turn" else name.upper())
         if self.controller.station:
             profile = self.controller.station
+            self._log(profile.sources)
             self._log("  ·  ".join(f"{k.upper()} {a.port} @{a.address}" for k, a in profile.axes.items()))
             self._log("Limits  " + "  ·  ".join(f"{k.upper()} {lo}…{hi}" for k, (lo, hi) in profile.limits.items()))
-            self.safety.show_status(self.controller.pending())
+
+    def _refused(self, message):
+        self.cancel()
+        self._notice = message
         self.refresh()
 
     def _controls(self):
@@ -162,11 +220,11 @@ class MainWindow(QtWidgets.QMainWindow):
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setHorizontalSpacing(4)
         self.axis = QtWidgets.QComboBox()
-        self.axis.addItems(["X", "Y", "Z", "Turn"])
         self.axis.setAccessibleName("Jog or go-to axis")
         self.step = QtWidgets.QSpinBox()
         self.step.setRange(1, 2**31 - 1)
         self.step.setValue(10)
+        self.axis.currentTextChanged.connect(self._axis_changed)
         self.step.setFixedWidth(86)
         self.axis.setFixedWidth(86)
         self.step.setAccessibleName("Jog step in counts")
@@ -180,9 +238,12 @@ class MainWindow(QtWidgets.QMainWindow):
         actions.addWidget(QtWidgets.QLabel("Target"), 1, 0)
         actions.addWidget(self.destination, 1, 1, 1, 2)
         actions.addWidget(button("Go to", self._goto), 1, 3)
-        actions.addWidget(button("Home Z", lambda: self._home("z")), 2, 0)
-        actions.addWidget(button("Home XY", lambda: self._home("xy")), 2, 1)
-        actions.addWidget(button("Set turn zero", lambda: self._home("turn")), 2, 2, 1, 2)
+        self.home_z = button("Home Z", lambda: self._home("z"))
+        self.home_xy = button("Home XY", lambda: self._home("xy"))
+        self.turn_zero = button("Set turn zero", lambda: self._home("turn"))
+        actions.addWidget(self.home_z, 2, 0)
+        actions.addWidget(self.home_xy, 2, 1)
+        actions.addWidget(self.turn_zero, 2, 2, 1, 2)
         for action in self.commands.findChildren(QtWidgets.QPushButton):
             action.setObjectName("compactBtn")
         layout.addWidget(self.commands)
@@ -195,7 +256,7 @@ class MainWindow(QtWidgets.QMainWindow):
         row.addWidget(self.move_button)
         row.addWidget(self.cancel_button)
         layout.addLayout(row)
-        hint = QtWidgets.QLabel("Click a slot or drag a marker to preview. Double-click a slot to move. "
+        hint = QtWidgets.QLabel("Click a cup or drag a marker to preview. Double-click a cup to move. "
                                 "Use ↑ / ↓ or the wheel on the lift to adjust, then Enter to move.")
         hint.setWordWrap(True)
         hint.setObjectName("hint")
@@ -204,6 +265,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.confirm_home = ""
         self.cancel()
         return body
+
+    def _axis_changed(self, label):
+        self.step.setValue(self.controller.settings.jog_step_raw if label == "Z" else 10)
 
     def _log(self, message, level="info"):
         self.console.append_line(message, level)
@@ -229,13 +293,17 @@ class MainWindow(QtWidgets.QMainWindow):
         elif label != "Poll":
             self._log(f"{label} complete.")
         if not self._guard.closing and (isinstance(result, Exception) or label != "Poll"):
-            self.safety.show_status(self.controller.pending())
+            self._show_pending()
         self.refresh()
 
     def _connect(self):
+        if self.ports is not None:
+            return
         self.cancel()
         if self.controller.motors.bound:
             self._start("Disconnect", self.controller.disconnect)
+        elif self.reconnect_for_stop:
+            self._recover()
         else:
             self._start("Connect", self.controller.connect)
 
@@ -265,6 +333,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._guard.closing or self._stopping or self.controller.active:
             return
         self.confirm_home = ""
+        self._notice = ""
         self.ghost = target.copy()
         values = "   ".join(f"{k.upper()} {v}" for k, v in target.items())
         self.summary.setText(f"{label}   ·   {values}")
@@ -335,7 +404,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller.disarm()
         self._notice = str(result) if isinstance(result, Exception) else "Halt sent. Re-arm and home before moving."
         if not self._guard.closing and not self._job:
-            self.safety.show_status(self.controller.pending())
+            self._show_pending()
         self._log(self._notice)
         self.refresh()
 
@@ -368,8 +437,7 @@ class MainWindow(QtWidgets.QMainWindow):
         targets = c.targets or self.ghost
         changed = {k for k, value in positions.items() if self._last.get(k) != value}
         self._last = positions.copy()
-        self.tray.actual = positions
-        self.tray.target = {**positions, **targets} if {"x", "y"} & targets.keys() else None
+        self.tray.track(positions, targets, c.load_counts, bool(c.active and {"x", "y"} & targets.keys()))
         self.cutaway.actual = positions.get("z")
         self.cutaway.target = targets.get("z")
         self.tray.update()
@@ -379,19 +447,24 @@ class MainWindow(QtWidgets.QMainWindow):
         for name, (actual, target, reference) in self.rows.items():
             actual.setText(str(positions.get(name, "—")))
             target.setText(str(targets.get(name, "—")))
-            reference.setText("Homed" if name in c.homed else "Not homed")
+            reference.setText("Not configured" if name not in c.motors.axes else
+                              "Homed" if name in c.homed else "Not homed")
         stale = c.stale and not c.active
         moving_z = c.active and "z" in c.targets
-        self.clearance.set_value("—" if stale or moving_z else ("Active" if c.top else "Released"))
+        self.clearance.set_value("—" if stale or moving_z or "z" not in positions else
+                                 ("Active" if c.top else "Released"))
         slot = c.station.observed_slot(positions) if c.station and {"x", "y"} <= c.homed and not stale else None
         self.slot.set_value("—" if slot is None else str(slot))
         status = c.state + (" · Armed" if c.armed else "")
         if status != self._last_status:
             self.header.set_status(status, "error" if c.fault else "active" if c.armed else "neutral")
             self._last_status = status
-        ready = not self._busy()
-        self.connection.setText("Disconnect" if c.motors.bound else "Connect")
-        self.connection.setEnabled(ready and bool(c.station))
+        ready = not self._busy() and self.ports is None
+        self.ports_button.setEnabled(ready and not c.motors.bound and not c.motors.is_holding()
+                                     and c.settings is not None)
+        self.connection.setText("Disconnect" if c.motors.bound else
+                                "Connect for recovery" if self.reconnect_for_stop else "Connect")
+        self.connection.setEnabled(ready and bool(c.motors.axes))
         self.arm.setChecked(c.armed)
         self.arm.setEnabled(ready and c.connected and not c.fault and not stale)
         enabled = self.arm.isEnabled() and c.armed
@@ -399,6 +472,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.commands.setEnabled(enabled or (self._job == "Poll" and c.armed))
         for action in self.commands.findChildren(QtWidgets.QPushButton):
             action.setEnabled(enabled)
+        has_xy = bool({"x", "y"} & c.motors.axes.keys())
+        self.home_xy.setEnabled(enabled and has_xy and "z" in c.motors.axes)
+        self.home_z.setEnabled(enabled and "z" in c.motors.axes)
+        self.turn_zero.setEnabled(enabled and "turn" in c.motors.axes)
         pending = bool(self.ghost or self.confirm_home)
         self.move_button.setEnabled(enabled and pending)
         self.cancel_button.setEnabled(pending)
@@ -407,8 +484,13 @@ class MainWindow(QtWidgets.QMainWindow):
             message += " Verify stopped, then disconnect and reconnect."
         elif stale and c.connected and not self._stopping:
             message = "Stale reading. Motion blocked until fresh readback."
+        elif not message and has_xy and "z" not in c.motors.axes:
+            message = "Z is not configured. XY requires verified lift clearance. Enable Z in Ports."
         elif not message and c.connected and c.state == "Not homed":
-            message = "Home Z first, then XY. Set turn zero at the physical reference before turning."
+            message = "Home enabled axes before moving. Home Z before XY. Verify physical zero before turning."
+        if c.settings and not c.motors.bound:
+            warning = conflicts(c.rapid, c.settings.ports, c.settings.addresses)
+            message = " ".join(filter(None, (message, warning)))
         self.warning.set_text(message)
         self.warning.setVisible(bool(message))
 
@@ -418,7 +500,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _close_cancelled(self, message):
         self._notice = message
         self._log(message, "error")
-        self.safety.show_status(self.controller.pending())
+        self._show_pending()
         self.timer.start()
         self.refresh()
 
