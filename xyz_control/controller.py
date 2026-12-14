@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import wraps
 from threading import Event, Lock
+import math
 import time
 
 from rapid_main.config import AppConfig
@@ -200,8 +201,9 @@ class XYZController:
                 self.motors.connect(axis.port, (name,))
                 client, _ = self._bound(name)
                 client.set_position_observer(self._in_motion)
+                if name == "z":
+                    self._set_lift_torques()
             self.motors.verify_connections()
-            self._set_lift_torques()
             self._read()
             self.home_switches = self._home_switch_state()
         except Exception:
@@ -210,14 +212,21 @@ class XYZController:
         self.fault = ""
 
     def _set_lift_torques(self):
-        """VB6 MotorCommConnect sets the lift's four torque limits to UpDownTorqueFactor
-        percent on every connect; without this the drive keeps whatever limit it holds,
-        which can be too low to raise the rod."""
-        if "z" not in self.motors.bound:
-            return
+        """Mirror VB6 MotorCommConnect for the lift: right after the port opens (and
+        the @255 173 416 ACK delay), SetTorques MotorUpDown with UpDownTorqueFactor
+        (loaded with Int()) for all four limits, before the first position read.
+        Like VB6 GetResponse, the reply is only reported; it never aborts Connect."""
         client, axis = self._bound("z")
-        factor = int(self.station.motion.updown_torque_factor)
-        client.set_torques(axis, factor, factor, factor, factor)
+        factor = math.floor(self.station.motion.updown_torque_factor)
+        try:
+            reply = client.set_torques(axis, factor, factor, factor, factor, check_reply=False)
+            note = f"reply {reply.strip()!r}"
+            if reply.lstrip().startswith("!"):
+                note += " (refused)"
+        except HardwareError as exc:
+            note = f"no usable reply ({exc})"
+        if self.home_trace is not None:
+            self.home_trace(f"Z {axis.port} lift torque {factor}% (VB6 UpDownTorqueFactor): {note}")
 
     def _home_switch_state(self):
         """Which reference switches are hit now: Z top, and X/Y at their home switch."""
