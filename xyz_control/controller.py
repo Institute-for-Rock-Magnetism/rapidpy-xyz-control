@@ -1,0 +1,423 @@
+"""Single command lane, independent priority halt, and verified motor closeout."""
+from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
+from threading import Event, Lock
+import time
+
+from rapid_main.config import AppConfig
+from rapid_main.twin import TwinFeed, TwinStore, geometry_from_config
+from rapid_main.twin.model import AxisSample, ChangerReading, Mode, MotionPhase, Provenance, Source, ValueKind
+from rapidpy_common.hardware import HardwareError, MotorSerialClient
+from rapidpy_common.hardware_safety import HardwareSafetyError
+from rapidpy_common.startup_closeout import describe_pending
+try:
+    from dc_motor_control.motor_safety import MotorSafety
+except ModuleNotFoundError as exc:
+    if exc.name != "dc_motor_control.motor_safety":
+        raise
+    from dc_motor_control.dc_motor_control.motor_safety import MotorSafety
+
+from .station import AXES, Station, count
+
+APP_ID = "xyz_control"
+STALE_S = 2.0
+XY = ("x", "y")
+
+
+def exclusive(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        if not self._lane.acquire(blocking=False):
+            raise HardwareError("Wait for the active operation.")
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._lane.release()
+    return run
+
+
+class StationMotors(MotorSafety):
+    def verify_connections(self):
+        self._verify(list(self.bound))
+
+    def recover(self, state):
+        # A disconnected restart must not silently substitute a journal port for
+        # a changed station binding. MotorSafety also verifies owner and token.
+        for name, entry in state["profile"].get("axes", {}).items():
+            if name not in self.axes or entry.get("port") != self.axes[name].port:
+                raise HardwareSafetyError("Restore the original station motor map before recovery.")
+        super().recover(state)
+
+
+class XYZController:
+    def __init__(self, *, path=None, store=None, client_factory=None, clock=time.monotonic):
+        self.clock = clock
+        self.station = None
+        self.problem = ""
+        try:
+            self.station = Station.load(path)
+        except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError) as exc:
+            self.problem = (f"Not configured. {exc} Check COM Port Mapper / RAPID Settings "
+                            "and reopen XYZ Control.")
+        axes = self.station.axes if self.station else {}
+        self.motors = StationMotors(APP_ID, axes, store=store, client_factory=client_factory or self._client)
+        self._lane = Lock()
+        self._cancel = Event()
+        self._cancel.set()
+        self._stopping = Event()
+        self._arm_lock = Lock()
+        self._stop_number = 0
+        self.homed = set()
+        self.positions = {}
+        self.targets = {}
+        self.top = False
+        self.last_read = None
+        self.active = ""
+        self.fault = ""
+        geometry = self.station.geometry if self.station else geometry_from_config(AppConfig(), revision=1)
+        self.twin = TwinStore(geometry, Mode.LIVE)
+        self._feed = TwinFeed(self.twin, epoch=self.twin.snapshot().epoch, source=Source.MOTOR,
+                              source_session=APP_ID, provenance=Provenance.LIVE, now=clock)
+
+    def _client(self):
+        return MotorSerialClient(config=self.station.motion)
+
+    @property
+    def connected(self):
+        bound = self.motors.bound.copy()
+        clients = self.motors.clients.copy()
+        return (bound.keys() == AXES.keys()
+                and all(a.port in clients and clients[a.port].is_connected for a in bound.values()))
+
+    @property
+    def armed(self):
+        return not self._cancel.is_set()
+
+    @property
+    def stale(self):
+        return self.last_read is None or self.clock() - self.last_read >= STALE_S
+
+    @property
+    def state(self):
+        if self.problem:
+            return "Not configured"
+        if self._stopping.is_set():
+            return "Stopping"
+        if self.active:
+            return self.active
+        if self.fault:
+            return "Faulted"
+        if not self.connected:
+            return "Disconnected"
+        if self.stale:
+            return "Stale reading"
+        return "Idle" if self.homed == AXES.keys() else "Not homed"
+
+    def pending(self):
+        return describe_pending(APP_ID, self.motors.store)
+
+    def _bound(self, name):
+        axis = self.motors.bound[name]
+        return self.motors.clients[axis.port], axis
+
+    @exclusive
+    def connect(self):
+        if not self.station:
+            raise HardwareError(self.problem)
+        if self.motors.bound:
+            raise HardwareError("Disconnect the existing motors first.")
+        self._invalidate()
+        try:
+            for name, axis in self.station.axes.items():
+                self.motors.connect(axis.port, (name,))
+                client, _ = self._bound(name)
+                client.set_position_observer(self._in_motion)
+            self.motors.verify_connections()
+            self._read()
+        except Exception:
+            self.motors.disconnect(self.motors.bound)
+            raise
+        self.fault = ""
+
+    def _invalidate(self):
+        self._cancel.set()
+        self.last_read = None
+        self.homed.clear()
+        self.targets = {}
+
+    @exclusive
+    def disconnect(self):
+        self._invalidate()
+        self.motors.disconnect(self.motors.bound)
+        self.positions = {}
+        self.fault = ""
+        self.top = False
+        epoch = self.twin.reset(geometry=self.station.geometry, mode=Mode.LIVE)
+        self._feed = TwinFeed(self.twin, epoch=epoch, source=Source.MOTOR, source_session=APP_ID,
+                              provenance=Provenance.LIVE, now=self.clock)
+
+    def _publish(self, name, position, phase):
+        self._feed.emit("position", lambda stamp: AxisSample(
+            stamp, AXES[name][3], position, phase=phase, homed=name in self.homed,
+        ), kind=ValueKind.OBSERVED)
+        if name in XY:
+            slot = self.station.observed_slot(self.positions) if set(XY) <= self.homed else None
+            self._feed.emit("result", lambda stamp: ChangerReading(
+                stamp, observed_slot=slot, reference_verified=set(XY) <= self.homed,
+                transfer_phase="unverified" if slot is None else "aligned",
+            ), kind=ValueKind.OBSERVED)
+
+    def _in_motion(self, axis, _timestamp, position):
+        # Only the command's own position polls feed the display during motion.
+        name = next(k for k, a in self.station.axes.items() if a.motor_id == axis.motor_id)
+        self.positions = {**self.positions, name: position}
+        self._publish(name, position, MotionPhase.MOVING)
+        if name in XY and self.armed:
+            # The common client calls this between complete position transactions.
+            # Observer exceptions are swallowed there, so explicitly latch cancellation.
+            try:
+                client, lift = self._bound("z")
+                self.top = client.check_internal_status(lift, 4) == 1
+                self._clearance()
+            except Exception as exc:
+                self.fault = str(exc)
+                self._invalidate()
+
+    def _read(self):
+        if not self.connected:
+            raise HardwareError("Connect all four motors.")
+        start = self.clock()
+        positions = {}
+        for name in AXES:
+            client, axis = self._bound(name)
+            position, velocity = client.read_registers(axis, (1, 7))
+            if not count(position) or not count(velocity) or velocity != 0:
+                raise HardwareError(f"{axis.name} is moving or its telemetry is invalid.")
+            positions[name] = position
+        client, axis = self._bound("z")
+        switch = client.check_internal_status(axis, 4)
+        if type(switch) is not int or switch not in (0, 1):
+            raise HardwareError("Invalid lift top switch.")
+        if self.clock() - start >= STALE_S:
+            raise HardwareError("Stale reading during motor scan.")
+        self.positions, self.top, self.last_read = positions, switch == 1, start
+        for name, position in positions.items():
+            self._publish(name, position, MotionPhase.STOPPED)
+
+    @exclusive
+    def poll(self):
+        try:
+            self._read()
+        except Exception as exc:
+            self._invalidate()
+            self.fault = str(exc)
+            raise
+
+    @exclusive
+    def arm(self):
+        number = self._stop_number
+        if not self.connected or self.stale or self.fault or self._stopping.is_set():
+            raise HardwareError("Connect and verify fresh, stopped readbacks before arming.")
+        with self.motors.store.operation_lease():
+            status = self.pending()
+            if status.kind != "none":
+                raise HardwareSafetyError(status.message)
+            with self._arm_lock:
+                if number != self._stop_number or self._stopping.is_set() or self.stale:
+                    raise HardwareError("Arming cancelled. Check stopped readbacks.")
+                self._cancel.clear()
+
+    def disarm(self):
+        self._cancel.set()
+
+    def request_stop(self):
+        # Synchronous admission barrier, including a command waiting for its worker.
+        with self._arm_lock:
+            self._stop_number += 1
+            self._stopping.set()
+            self._invalidate()
+
+    def stop(self):
+        self.request_stop()
+
+        def halt(item):
+            name, axis = item
+            try:
+                self.motors.clients[axis.port].halt(axis)
+            except Exception as exc:
+                try:
+                    self.motors.clients[axis.port].stop(axis)
+                except Exception as fallback:
+                    return f"{name}: {exc} (fallback stop failed: {fallback})"
+                return f"{name}: {exc}"
+            return ""
+
+        try:
+            # Each port has its own request/reply lock. A dead port must not delay the others.
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                errors = list(filter(None, workers.map(halt, list(self.motors.bound.items()))))
+            if errors:
+                self.fault = "Halt unverified. " + ", ".join(errors)
+                raise HardwareSafetyError(self.fault)
+        finally:
+            self._stopping.clear()
+
+    def _ready(self):
+        if not self.armed or self._stopping.is_set():
+            raise HardwareError("Motion armed must be on.")
+        if self.fault or not self.connected:
+            raise HardwareError("Connect and verify motor status.")
+        if self.stale:
+            raise HardwareError("Stale reading. Wait for fresh motor positions.")
+
+    def _clearance(self):
+        if ("z" not in self.homed or not self.top
+                or abs(self.positions["z"]) > min(150, abs(self.station.motion.sample_bottom) * .1)):
+            raise HardwareError("XY requires a homed lift at clearance with the top switch active.")
+
+    def _validate(self, targets):
+        self._ready()
+        if not targets or not (set(targets) <= set(XY) or set(targets) in ({"z"}, {"turn"})):
+            raise HardwareError("Select XY, Z or turn separately.")
+        if set(targets) - self.homed:
+            raise HardwareError("Requested axis is not homed.")
+        for name, target in targets.items():
+            low, high = self.station.limits[name]
+            if not count(target) or not low <= target <= high:
+                raise HardwareError(f"{name.upper()} target outside soft limits [{low}, {high}].")
+        if set(targets) & set(XY):
+            self._clearance()
+        if "z" in targets and targets["z"] < 0:
+            if not set(XY) <= self.homed or self.station.observed_slot(self.positions) is None:
+                raise HardwareError("Below-top Z requires XY homed and aligned over one calibrated hole.")
+
+    def _run(self, label, targets, operation, **parameters):
+        self._ready()
+        self.active = label
+        self.targets = dict(targets)
+        try:
+            def checked():
+                self._ready()
+                self._read()  # second admission check under the journal's operation lease
+                self._ready()
+                operation()
+            self.motors.run_motion(label, tuple(AXES), checked, self._cancel,
+                                   targets=targets, **parameters)
+        except Exception as exc:
+            if self.armed:
+                self.fault = str(exc)
+            self._invalidate()
+            raise
+        finally:
+            self.active = ""
+            self.targets = {}
+
+    @exclusive
+    def move(self, targets):
+        self._move(dict(targets))
+
+    def _move(self, targets, *, jog_start=None):
+        self._validate(targets)
+        motion = self.station.motion
+        speeds = dict(x=motion.changer_speed, y=motion.changer_speed,
+                      z=motion.lift_speed_slow, turn=motion.turner_speed)
+
+        def execute():
+            if jog_start is not None and self.positions[next(iter(targets))] != jog_start:
+                raise HardwareError("Position changed before jog. Check the axis before retrying.")
+            # Finish and re-verify each leg before dispatching another.
+            for name, target in targets.items():
+                self._validate(targets)
+                client, axis = self._bound(name)
+                result = client.move_motor(axis, target, speeds[name], wait_for_stop=True)
+                self._read()
+                tolerance = abs(motion.one_step) * .02 if name in XY else (9 if name == "turn" else 150)
+                if not result.success or abs(self.positions[name] - target) > tolerance:
+                    raise HardwareError(f"{axis.name} stopped short of target {target}.")
+                if name in XY:
+                    self._clearance()
+                if name == "z" and self.top and abs(self.positions["z"]) > 150:
+                    raise HardwareError("Lift position disagrees with the top switch.")
+        self._run("Moving", targets, execute)
+
+    @exclusive
+    def jog(self, name, delta):
+        self._ready()
+        if not count(delta) or name not in AXES:
+            raise HardwareError("Invalid jog.")
+        start = self.positions[name]
+        self._move({name: start + delta}, jog_start=start)
+
+    def _switches(self, name):
+        client, axis = self._bound(name)
+        bits = (4, 5) if name == "x" else (5, 6)
+        pair = tuple(client.check_internal_status(axis, bit) for bit in bits)
+        if any(type(v) is not int for v in pair) or pair not in ((0, 1), (1, 0), (1, 1)):
+            raise HardwareError(f"Contradictory or invalid {name.upper()} switches.")
+        return pair
+
+    def _home_xy(self):
+        motion = self.station.motion
+        # Changer's two switch passes, one axis at a time, with independent
+        # stationary and lift clearance checks before each new dispatch.
+        for phase, distance in enumerate((motion.xy_neg_homing_distance, motion.xy_pos_homing_distance)):
+            for name in XY:
+                self._read()
+                self._clearance()
+                if self._switches(name)[phase] != 0:
+                    if not count(self.positions[name] + distance):
+                        raise HardwareError("XY homing travel would overflow.")
+                    client, axis = self._bound(name)
+                    self._ready()
+                    result = client.move_motor(axis, distance, motion.changer_speed, wait_for_stop=True,
+                                               stop_enable=(-1 if name == "x" else -2) - phase,
+                                               stop_condition=0, relative_mode=True)
+                    if not result.success:
+                        raise HardwareError("XY switch search failed.")
+                self._read()
+                self._clearance()
+                if self._switches(name)[phase] != 0:
+                    raise HardwareError(f"{name.upper()} did not reach its reference switch.")
+        for name in XY:
+            self._ready()
+            client, axis = self._bound(name)
+            client.zero_target_pos(axis)
+        self._read()
+        self._clearance()
+        for name, expected in zip(XY, self.station.table.xy_home):
+            if (self._switches(name) != (1, 0)
+                    or abs(self.positions[name] - expected) > abs(motion.one_step) * .02):
+                raise HardwareError("XY switches or counts disagree with calibrated home.")
+
+    @exclusive
+    def home(self, name, *, confirmed=False):
+        self._ready()
+        if name not in ("xy", "z", "turn"):
+            raise HardwareError("Unknown reference.")
+        if name == "xy":
+            self._clearance()
+        if name != "z" and confirmed is not True:
+            raise HardwareError("Confirm the empty rod or physical turn reference first.")
+        names = XY if name == "xy" else (name,)
+        self.homed.difference_update(names)
+
+        def reference():
+            if name == "xy":
+                self._home_xy()
+            elif name == "z":
+                client, axis = self._bound(name)
+                result = client.home_to_top(axis)
+                self._read()
+                if not result.success or not self.top or abs(self.positions["z"]) > 150:
+                    raise HardwareError("Lift home did not verify top switch and zero.")
+            else:
+                client, axis = self._bound(name)
+                client.relabel_turning_zero(axis)
+                self._read()
+                if abs(self.positions["turn"]) >= 10:
+                    raise HardwareError("Turn zero did not verify.")
+        self._run("Homing", dict.fromkeys(names, 0), reference, confirmed=confirmed)
+        with self._arm_lock:
+            if self.armed:
+                self.homed.update(names)
+
