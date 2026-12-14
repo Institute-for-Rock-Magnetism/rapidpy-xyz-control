@@ -201,12 +201,23 @@ class XYZController:
                 client, _ = self._bound(name)
                 client.set_position_observer(self._in_motion)
             self.motors.verify_connections()
+            self._set_lift_torques()
             self._read()
             self.home_switches = self._home_switch_state()
         except Exception:
             self.motors.disconnect(self.motors.bound)
             raise
         self.fault = ""
+
+    def _set_lift_torques(self):
+        """VB6 MotorCommConnect sets the lift's four torque limits to UpDownTorqueFactor
+        percent on every connect; without this the drive keeps whatever limit it holds,
+        which can be too low to raise the rod."""
+        if "z" not in self.motors.bound:
+            return
+        client, axis = self._bound("z")
+        factor = int(self.station.motion.updown_torque_factor)
+        client.set_torques(axis, factor, factor, factor, factor)
 
     def _home_switch_state(self):
         """Which reference switches are hit now: Z top, and X/Y at their home switch."""
