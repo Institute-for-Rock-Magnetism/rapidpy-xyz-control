@@ -9,12 +9,12 @@ from rapidpy_common import gui_gc, layout_store
 from rapidpy_common.glass import apply_glassmorphism_theme, install_glass_shell
 from rapidpy_common.paths import station_data_directory
 from rapidpy_common.resources import asset_directory
-from rapidpy_common.safety_ui import LifecycleRunner, SafetyBanner
+from rapidpy_common.safety_ui import LifecycleRunner, SafetyBanner, lock_app_instance
 from rapidpy_common.ui import apply_window_bounds_guard, set_app_icon
 from rapidpy_common.widgets import ConsolePanel, GlassBanner, TelemetryStrip
 from rapidpy_common.workspace import CardSpec, CardWorkspace
 
-from .controller import XYZController
+from .controller import APP_ID, XYZController
 from .ports import PortsDialog
 from .station import AXES, conflicts
 from .views import Cutaway, Tray
@@ -79,6 +79,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ask_home_all = self._ask_home_all
         self._stopping = False
         self._notice = ""
+        self._live_owner = False
         self._last = {}
         self._last_status = None
         self._last_revision = None
@@ -155,6 +156,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _show_pending(self):
         status = self.controller.pending()
         self.safety.show_status(status)
+        self._live_owner = status.kind == "live"
         self.reconnect_for_stop = status.kind == "own" and not self.controller.motors.bound
         if self.reconnect_for_stop:
             self.safety.recover_button.hide()
@@ -507,7 +509,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if status != self._last_status:
             self.header.set_status(status, "error" if c.fault else "active" if c.armed else "neutral")
             self._last_status = status
-        ready = not self._blocked() and self.ports is None
+        ready = not self._blocked() and self.ports is None and not self._live_owner
         self.ports_button.setEnabled(ready and not c.motors.bound and not c.motors.is_holding()
                                      and c.settings is not None)
         self.connection.setText("Disconnect" if c.motors.bound else
@@ -569,7 +571,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 def main() -> int:
-    app = QtWidgets.QApplication(sys.argv)
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    lock = lock_app_instance(APP_ID)
+    if lock is None:
+        return 1
     gui_gc.install(app)
     apply_window_bounds_guard(app)
     apply_glassmorphism_theme(app)
