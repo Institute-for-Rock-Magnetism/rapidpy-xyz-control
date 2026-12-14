@@ -173,9 +173,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.arm.clicked.connect(self._arm)
         self.stop_button = button("STOP ALL", self.stop, "safetyStop")
         self.stop_button.setMinimumSize(146, 42)
+        self.home_all_button = button("Home all", self._home_all_clicked)
+        self.home_all_button.setToolTip("Z to its top switch, then X and Y together (VB6 order). Any tab.")
         self.clearance = strip.add_kpi("top", "Top switch")
         self.slot = strip.add_kpi("slot", "Slot")
-        for widget in (self.connection, self.arm, self.stop_button):
+        for widget in (self.connection, self.arm, self.home_all_button, self.stop_button):
             strip.add_safety_action(widget)
         self.header = install_glass_shell(
             self, self.tabs, title=TITLE, subtitle="Crosshair · actual     Gold ring · target",
@@ -456,12 +458,22 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cancel()
             self._start("Home all", c.home_all)
 
+    def _home_all_clicked(self):
+        c = self.controller
+        if self._blocked() or not c.connected or c.fault or self._guard.closing:
+            return
+        missing = [name for name in ("z", "x", "y") if name in c.motors.axes and name not in c.homed]
+        if self.ask_home_all(missing):
+            self.cancel()
+            self._start("Home all", c.home_all)
+
     def _ask_home_all(self, missing):
         names = {"z": "Z top switch", "x": "X home switch", "y": "Y home switch"}
         box = QtWidgets.QMessageBox(self)
         box.setIcon(QtWidgets.QMessageBox.Question)
         box.setWindowTitle("Home all axes?")
-        box.setText("Not hit: " + ", ".join(names[name] for name in missing) + ".")
+        box.setText("Not referenced: " + ", ".join(names[name] for name in missing) + "." if missing
+                    else "Re-home every axis from its reference switches.")
         box.setInformativeText(
             "Home all axes now? Motion is armed, Z rises to its top switch, then X and Y "
             "run to their switches.\n\nCheck that the rod is empty and the path is clear. "
@@ -668,6 +680,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                 "Connect for recovery" if self.reconnect_for_stop else "Connect")
         self.connection.setEnabled(ready and bool(c.motors.axes))
         self.status_button.setEnabled(ready and c.connected and not c.active)
+        self.home_all_button.setEnabled(ready and c.connected and not c.active and not c.fault and not stale
+                                        and bool({"z", "x", "y"} & c.motors.axes.keys()))
         self.arm.setChecked(c.armed)
         self.arm.setEnabled(ready and c.connected and not c.fault and not stale)
         enabled = self.arm.isEnabled() and c.armed

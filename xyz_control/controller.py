@@ -27,6 +27,8 @@ APP_ID = "xyz_control"
 STALE_S = 2.0
 XY = ("x", "y")
 XY_SWITCH_BITS = {"x": (4, 5), "y": (5, 6)}
+XY_SWITCH_TIMEOUT_S = 60.0
+XY_STALL_S = 1.5
 
 
 def _status_line(name, client, axis):
@@ -492,20 +494,54 @@ class XYZController:
         def execute():
             if jog_start is not None and self.positions[next(iter(targets))] != jog_start:
                 raise HardwareError("Position changed before jog. Check the axis before retrying.")
-            # Finish and re-verify each leg before dispatching another.
+            if set(targets) <= set(XY):
+                self._move_xy(targets, speeds)
+                return
             for name, target in targets.items():
                 self._validate(targets)
                 client, axis = self._bound(name)
                 result = client.move_motor(axis, target, speeds[name], wait_for_stop=True)
                 self._read()
-                tolerance = abs(motion.one_step) * .02 if name in XY else (9 if name == "turn" else 150)
+                tolerance = 9 if name == "turn" else 150
                 if not result.success or abs(self.positions[name] - target) > tolerance:
                     raise HardwareError(f"{axis.name} stopped short of target {target}.")
-                if name in XY:
-                    self._clearance()
                 if name == "z" and self.top and abs(self.positions["z"]) > 150:
                     raise HardwareError("Lift position disagrees with the top switch.")
         self._run("Moving", targets, execute)
+
+    def _move_xy(self, targets, speeds):
+        """VB6 ChangerMotortoHole (XY table): MoveMotorAbsoluteXY X without waiting,
+        then Y, so both travel together; if either ends more than 2% of OneStep
+        off, repeat each at half ChangerSpeed (waiting); still off is an error."""
+        motion = self.station.motion
+        tolerance = abs(motion.one_step) * .02
+
+        def off():
+            self._read()
+            self._clearance()
+            return {name: target for name, target in targets.items()
+                    if abs(self.positions[name] - target) > tolerance}
+
+        self._validate(targets)
+        dispatched = []
+        for name, target in targets.items():
+            client, axis = self._bound(name)
+            self._ready()
+            client.move_motor(axis, target, speeds[name], wait_for_stop=False)
+            dispatched.append((client, axis))
+        for client, axis in dispatched:
+            client.wait_for_motor_stop(axis)
+        missed = off()
+        if missed:
+            for name, target in targets.items():
+                self._validate(targets)
+                client, axis = self._bound(name)
+                client.move_motor(axis, target, round(.5 * speeds[name]), wait_for_stop=True)
+            missed = off()
+        if missed:
+            detail = ", ".join(f"{name.upper()} at {self.positions[name]} (target {target})"
+                               for name, target in missed.items())
+            raise HardwareError(f"Unacceptable slop moving the XY table: {detail}.")
 
     @exclusive
     def jog(self, name, delta):
@@ -528,29 +564,30 @@ class XYZController:
     def _home_xy(self, names):
         motion = self.station.motion
         self.load_counts = None
-        # Changer's two switch passes, one axis at a time, with independent
-        # stationary and lift clearance checks before each new dispatch.
+        # VB6 HomeToCenter: each pass dispatches every axis still off its switch
+        # without waiting (MoveMotorXY ... False), then polls the switches every
+        # 50 ms until all are set, so X and Y travel together. Negative switches
+        # first (X bit 4 / Y bit 5), then positive (X bit 5 / Y bit 6).
         for phase, distance in enumerate((motion.xy_neg_homing_distance, motion.xy_pos_homing_distance)):
+            self._read()
+            self._clearance()
+            moving = {}
             for name in names:
-                self._read()
-                self._clearance()
-                start = self.positions[name]
-                result = None
                 if self._switches(name)[phase] != 0:
+                    start = self.positions[name]
                     if not count(start + distance):
                         raise HardwareError("XY homing travel would overflow.")
                     client, axis = self._bound(name)
                     self._ready()
-                    result = client.move_motor(axis, distance, motion.changer_speed, wait_for_stop=True,
+                    result = client.move_motor(axis, distance, motion.changer_speed, wait_for_stop=False,
                                                stop_enable=(-1 if name == "x" else -2) - phase,
                                                stop_condition=0, relative_mode=True)
-                    if not result.success:
-                        raise HardwareError("XY switch search failed.")
-                self._read()
-                self._clearance()
+                    moving[name] = [start, start, time.monotonic(), result.reply]
+            self._await_xy_switches(moving, phase)
+            self._read()
+            self._clearance()
+            for name in names:
                 if self._switches(name)[phase] != 0:
-                    if result is not None:
-                        check_home_travel(client, axis, name.upper(), start, self.positions[name], result.reply)
                     raise HardwareError(f"{name.upper()} did not reach its reference switch.")
             if phase == 0:
                 corner = self.positions.copy()
@@ -571,6 +608,38 @@ class XYZController:
                 raise HardwareError("XY switches or counts disagree with calibrated home.")
         if names == XY:
             self.load_counts = offsets
+
+    def _await_xy_switches(self, moving, phase):
+        """Poll the dispatched XY axes together until each reaches its switch.
+
+        Fails (and the journal context halts every axis) on STOP or disarm, on
+        losing the lift's top switch, after XY_SWITCH_TIMEOUT_S, or when an axis
+        stops short of its switch for XY_STALL_S."""
+        # Real time: these bound physical travel, independent of the display clock.
+        deadline = time.monotonic() + XY_SWITCH_TIMEOUT_S
+        while moving:
+            time.sleep(.05)  # VB6 DelayTime 0.05
+            self._ready()
+            if "z" in self.motors.bound:
+                client, axis = self._bound("z")
+                if client.check_internal_status(axis, 4) != 1:
+                    raise HardwareError("Lift left its top switch during XY homing.")
+            now = time.monotonic()
+            for name in list(moving):
+                client, axis = self._bound(name)
+                if self._switches(name)[phase] == 0:
+                    del moving[name]
+                    continue
+                start, last, since, reply = moving[name]
+                position = client.read_position(axis)
+                if position != last:
+                    moving[name] = [start, position, now, reply]
+                elif now - since >= XY_STALL_S:
+                    check_home_travel(client, axis, name.upper(), start, position, reply)
+                    raise HardwareError(f"{name.upper()} stopped at {position} before its reference switch.")
+            if moving and now > deadline:
+                raise HardwareError("Timed out during "
+                                    f"{'negative' if phase == 0 else 'positive'}-limit XY homing pass.")
 
     @exclusive
     def home(self, name, *, confirmed=False):
