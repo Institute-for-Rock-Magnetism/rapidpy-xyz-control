@@ -10,6 +10,8 @@ from tempfile import NamedTemporaryFile
 from rapid_main.config import serial_port_key
 from rapidpy_common.hardware import sample_dropoff_position
 
+from .speed import speed_scales
+
 try:
     from changer_xy_control import profile
 except ImportError:  # source tree
@@ -42,7 +44,13 @@ class Settings:
     sample_height_cm: float
     af_raw: int
     irm_raw: int
+    xy_velocity_raw: int
+    turn_velocity_raw: int
+    speed_limits: dict[str, list[float]]
     scoil_raw: int = 0
+
+    def velocity(self, group):
+        return getattr(self, f"{group}_velocity_raw")
 
     def __post_init__(self):
         names = {"x", "y", "z", "turn"}
@@ -90,9 +98,20 @@ def _read(path):
     return raw
 
 
+def _snapshot(**data):
+    # Older XYZ snapshots already contain the original station defaults and Z command.
+    motion = data["controller"]
+    data.setdefault("xy_velocity_raw", motion["changer_speed"])
+    data.setdefault("turn_velocity_raw", motion["turner_speed"])
+    if "speed_limits" not in data:
+        scales = speed_scales(motion, data["calibrations"], data["lift_counts_per_cm"])
+        data["speed_limits"] = {key: scale.default_limits() for key, scale in scales.items()}
+    return Settings(**data)
+
+
 def load_settings():
     if XYZ_PATH.exists():
-        return Settings(**_read(XYZ_PATH)), []
+        return _snapshot(**_read(XYZ_PATH)), []
 
     # Use only explicitly saved fields. Both old GUI loaders supply hardware
     # defaults for missing keys (including ports and positive-down travel).
@@ -128,9 +147,13 @@ def load_settings():
     if "SampleTop" not in motor and height > 0:
         motion.sample_height = height
     measurement = integer(motor.get("MeasPos"), z.get("target_raw", 0))
-    settings = Settings(
-        ports, addresses, source, cups, [parsed.xy_home_x, parsed.xy_home_y],
-        asdict(motion), abs(parsed.updown_motor_1cm),
+    controller = asdict(motion)
+    lift = speed_scales(controller, cups, parsed.updown_motor_1cm)["z"]
+    default_z = min(lift.cap, lift.to_raw(1.)) if lift.counts_per_unit else motion.lift_speed_slow
+    settings = _snapshot(
+        ports=ports, addresses=addresses, settings_path=source, calibrations=cups,
+        xy_home=[parsed.xy_home_x, parsed.xy_home_y], controller=controller,
+        lift_counts_per_cm=abs(parsed.updown_motor_1cm),
         top_raw=0, zero_raw=integer(motor.get("ZeroPos"), 0),
         pickup_raw=z.get("pickup_raw", bottom),
         dropoff_raw=z.get("dropoff_raw", sample_dropoff_position(bottom, height, use_xy_table=True)),
@@ -138,7 +161,7 @@ def load_settings():
         susceptibility_meter_raw=z.get("susceptibility_meter_raw", integer(motor.get("SCoilPos"), 0)),
         min_raw_count=z.get("min_raw_count", integer(motor.get("MinUpDownPos"), measurement)),
         max_raw_count=z.get("max_raw_count", 0),
-        z_velocity_raw=z.get("z_velocity_raw", motion.lift_speed_slow),
+        z_velocity_raw=z.get("z_velocity_raw", default_z),
         jog_step_raw=z.get("jog_step_raw", 10), sample_height_cm=z.get("sample_height_cm", 2.54),
         af_raw=integer(motor.get("AFPos"), 0), irm_raw=integer(motor.get("IRMPos"), 0),
         scoil_raw=integer(motor.get("SCoilPos"), 0),

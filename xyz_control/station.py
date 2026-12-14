@@ -12,6 +12,7 @@ from rapidpy_common.hardware import MotorAxisConfig, MotorControllerConfig
 from rapidpy_common.sample_tray import TRAY_CENTER_DROP_HOLE
 
 from .settings import Settings
+from .speed import SpeedScale, speed_scales
 
 AXES = {
     "x": ("changer_x", "ChangerX", 1, Axis.X),
@@ -159,6 +160,7 @@ class Station:
     table: QueueStationGeometry
     geometry: TwinGeometry
     limits: dict[str, tuple[int, int]]
+    speeds: dict[str, SpeedScale]
     settings: Settings
     sources: str
 
@@ -190,7 +192,11 @@ class Station:
         for index, name in enumerate(("x", "y")):
             values = [pair[index + 1] for pair in table.xy_positions] + [table.xy_home[index]]
             limits[name] = min(values), max(values)
-        return cls(axes, motion, table, geometry, limits, settings, sources)
+        speeds = speed_scales(settings.controller, settings.calibrations, settings.lift_counts_per_cm)
+        if (not isinstance(settings.speed_limits, dict) or settings.speed_limits.keys() != speeds.keys()
+                or not all(count(s.cap) and s.cap > 0 and count(settings.velocity(k)) for k, s in speeds.items())):
+            raise ValueError("Check XYZ speed limits and raw velocities.")
+        return cls(axes, motion, table, geometry, limits, speeds, settings, sources)
 
     def observed_slot(self, positions):
         try:

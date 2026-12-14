@@ -19,6 +19,8 @@ from .compass import Compass, turn_target
 from .controller import APP_ID, XYZController
 from .graphs import GraphCard
 from .ports import PortsDialog
+from .speed import HIGH_SPEED_CONFIRM_CM_PER_SEC
+from .speed_controls import SpeedLimitsDialog, SpeedRow
 from .station import AXES, conflicts
 from .views import Cutaway, Tray
 
@@ -50,6 +52,9 @@ class MotionPanel(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(10, 5, 10, 6)
         layout.setSpacing(4)
+        self.speed = SpeedRow(group)
+        self.speed.changed.connect(lambda raw: window._save_speed(group, raw))
+        layout.addWidget(self.speed)
         self.commands = QtWidgets.QWidget()
         grid = QtWidgets.QGridLayout(self.commands)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -159,6 +164,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller.home_trace = self.home_trace.emit
         self.presenter = TwinPresenter(self.controller.twin.reader, now=self.controller.clock, parent=self)
         self.ports = None
+        self.speed_dialog = None
         self.tray = Tray(self.controller.station)
         self.tray.refused.connect(self._refused)
         self.cutaway = Cutaway(self.presenter, self.controller.station)
@@ -185,6 +191,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_button = button("Motor status", lambda: self._start("Motor status", self.controller.motor_status),
                                     "compactBtn")
         self.header.trailing.addWidget(self.status_button)
+        self.limits_button = button("Speed limits", self._speed_limits, "compactBtn")
+        self.header.trailing.addWidget(self.limits_button)
         self.ports_button = button("Ports", self._ports, "compactBtn")
         self.header.trailing.addWidget(self.ports_button)
         self.reset_button = button("Reset layout", lambda: self.workspace.reset(), "compactBtn")
@@ -246,7 +254,7 @@ class MainWindow(QtWidgets.QMainWindow):
             page.addWidget(message)
             label = "Turn" if group == "turn" else group.upper()
             return CardSpec("controls", f"{label} controls · encoder counts", page, ("left", row),
-                            min_width=438, min_height=166 if group != "z" else 208)
+                            min_width=454, min_height=220 if group != "z" else 255)
 
         def add(key, title, cards, **splits):
             space = CardWorkspace(cards, default_splits=splits, collapsible_side=False,
@@ -255,18 +263,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tabs.addTab(space, title)
 
         add("overview", "Overview", [
-            CardSpec("axes", "Axes · encoder counts", self._axis_table(), ("left", 0), min_height=185),
+            CardSpec("axes", "Axes · encoder counts", self._axis_table(), ("left", 0), min_height=220),
             console("overview"), graph(None),
-        ], columns=.36, left=.37)
+        ], columns=.43, left=.42)
         add("xy", "XY stage", [
             CardSpec("tray", "Tray", self.tray, ("left", 0), min_height=285, header_actions=(self.track_xy,)),
             controls("xy", 1), console("xy", row=2), graph("x"), graph("y", 1),
-        ], columns=.40, left=.51, left_lower=.58, right=.5)
+        ], columns=.41, left=.45, left_lower=.66, right=.5)
         add("z", "Z lift", [
             CardSpec("lift", "Lift cutaway", self.cutaway, ("left", 0), min_height=330,
                      header_actions=(self.track,)),
             controls("z", 1), graph("z"), console("z", "right"),
-        ], columns=.38, left=.63, right=.73)
+        ], columns=.4, left=.58, right=.73)
         self.compass = Compass()
         self.compass.preview.connect(self._preview_turn)
         self.compass.input.valueChanged.connect(self._turn_edited)
@@ -274,7 +282,7 @@ class MainWindow(QtWidgets.QMainWindow):
         add("turn", "Rotator", [
             CardSpec("compass", "Turn angle", self.compass, ("left", 0), min_width=455, min_height=310),
             controls("turn", 1), graph("turn"), console("turn", "right"),
-        ], columns=.47, left=.69, right=.69)
+        ], columns=.47, left=.63, right=.69)
         self.home_xy = self.controls["xy"].home
         self.home_z = self.controls["z"].home
         self.turn_zero = self.controls["turn"].home
@@ -366,6 +374,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for key, panel in self.controls.items():
             panel.configure(self.controller, self.cutaway)
             self.control_pages[key].setCurrentIndex(0 if panel.axis.count() else 1)
+        self._sync_speeds()
         for graph in self.graphs.values():
             graph.configured = set(axes)
             graph.pause.setChecked(False)
@@ -386,16 +395,77 @@ class MainWindow(QtWidgets.QMainWindow):
         layout.setContentsMargins(6, 8, 6, 8)
         layout.setSpacing(6)
         grid = QtWidgets.QGridLayout()
-        for col, label in enumerate(("Axis", "Actual", "Target", "Reference")):
+        for col, label in enumerate(("Axis", "Actual", "Target", "Reference", "Speed")):
             grid.addWidget(QtWidgets.QLabel(label), 0, col)
         self.rows = {}
         for row, (key, title) in enumerate(zip(AXES, ("X", "Y", "Z · lift", "Turn")), 1):
-            cells = [QtWidgets.QLabel(value) for value in (title, "—", "—", "Not homed")]
+            cells = [QtWidgets.QLabel(value) for value in (title, "—", "—", "Not homed", "—")]
             for col, cell in enumerate(cells):
                 grid.addWidget(cell, row, col)
             self.rows[key] = cells[1:]
         layout.addLayout(grid)
         return body
+
+    def _sync_speeds(self):
+        c = self.controller
+        for group, panel in self.controls.items():
+            panel.speed.configure(c)
+            for name in panel.names:
+                text = "—"
+                if name in c.motors.axes:
+                    scale = c.station.speeds[group]
+                    raw = c.settings.velocity(group)
+                    try:
+                        scale.check(raw, c.settings.speed_limits[group])
+                        text = f"{scale.physical(raw):.6g} {scale.unit}"
+                    except ValueError:
+                        text = "Blocked"
+                    text += f"\n{raw:,} raw"
+                self.rows[name][-1].setText(text)
+
+    def _save_speed(self, group, raw):
+        if not self._blocked() and self.controller.settings.velocity(group) != raw:
+            self._save_speed_settings(lambda: self.controller.save_speed(group, raw))
+        else:
+            self._sync_speeds()
+
+    def _save_speed_settings(self, save):
+        if self._job == "Poll":
+            self._start("Save speed", save)
+            return
+        try:
+            save()
+        except (HardwareError, ValueError, OSError) as exc:
+            self._refused(str(exc))
+        else:
+            self._notice = ""
+        self._sync_speeds()
+        self.refresh()
+
+    def _speed_limits(self):
+        dialog = SpeedLimitsDialog(self.controller, self)
+
+        def save():
+            limits = dialog.limits
+            self._save_speed_settings(lambda: self.controller.save_speed_limits(limits))
+
+        self._show_speed_dialog(dialog, save)
+
+    def _show_speed_dialog(self, dialog, accepted):
+        # Modeless so STOP ALL remains available. A stop cancels the pending action.
+        def finished(result):
+            self.speed_dialog = None
+            dialog.deleteLater()
+            if result == expected and not self._blocked():
+                accepted()
+            self.refresh()
+
+        self.speed_dialog = dialog
+        expected = QtWidgets.QMessageBox.Yes if isinstance(dialog, QtWidgets.QMessageBox) else QtWidgets.QDialog.Accepted
+        dialog.setWindowModality(Qt.NonModal)
+        dialog.finished.connect(finished)
+        dialog.show()
+        self.refresh()
 
     def _log(self, message, level="info"):
         self.console.append_line(message, level)
@@ -410,7 +480,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _blocked(self):
         """An operator action is running or waiting. The poll alone never blocks the controls."""
-        return bool((self._job and self._job != "Poll") or self._queued
+        return bool((self._job and self._job != "Poll") or self._queued or self.speed_dialog
                     or self._stopping or self._guard.closing)
 
     def _start(self, label, operation):
@@ -432,6 +502,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _finished(self, result):
         label, self._job = self._job, ""
         queued, self._queued = self._queued, None
+        if label == "Save speed":
+            self._sync_speeds()
         if isinstance(result, Exception):
             self._notice = str(result)
             self._log(self._notice, "error")
@@ -550,6 +622,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh()
 
     def cancel(self):
+        if self.speed_dialog:
+            self.speed_dialog.reject()
         self.ghost = {}
         self.confirm_home = ""
         self.tray.origin = None
@@ -589,15 +663,38 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh()
 
     def _move(self, target):
+        if self._blocked():
+            return
         self.cancel()
         label = "Move " + "  ".join(f"{k.upper()} {v}" for k, v in target.items())
-        self._start(label, lambda: self.controller.move(target))
+        group = "xy" if {"x", "y"} & target.keys() else next(iter(target))
+        self._manual_motion(group, label, lambda: self.controller.move(target))
 
     def _jog(self, panel, direction):
+        if self._blocked():
+            return
         self.cancel()
         name = panel.axis.currentData()
         delta = panel.step.value() * direction
-        self._start(f"Jog {name.upper()} {delta:+}", lambda: self.controller.jog(name, delta))
+        self._manual_motion(panel.group, f"Jog {name.upper()} {delta:+}", lambda: self.controller.jog(name, delta))
+
+    def _manual_motion(self, group, label, operation):
+        c = self.controller
+        scale = c.station.speeds[group]
+        raw = c.settings.velocity(group)
+        try:
+            scale.check(raw, c.settings.speed_limits[group])
+        except ValueError as exc:
+            self._refused(str(exc))
+            return
+        if group == "turn" or scale.physical(raw) < HIGH_SPEED_CONFIRM_CM_PER_SEC:
+            self._start(label, operation)
+            return
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "High speed confirmation",
+                                    f"{label} at {scale.physical(raw):.4g} cm/s ({raw:,} raw counts/s)?",
+                                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, self)
+        box.setDefaultButton(QtWidgets.QMessageBox.No)
+        self._show_speed_dialog(box, lambda: self._start(label, operation))
 
     def stop(self):
         if not self._stopping:
@@ -612,6 +709,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _halted(self, result):
         self._stopping = False
         self.controller.disarm()
+        self._sync_speeds()
         self._notice = str(result) if isinstance(result, Exception) else "Halt sent. Re-arm and home before moving."
         if not self._guard.closing and not self._job:
             self._show_pending()
@@ -654,7 +752,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cutaway.update()
         if changed:
             QtCore.QTimer.singleShot(0, self, lambda: self._follow(changed))
-        for name, (actual, target, reference) in self.rows.items():
+        for name, (actual, target, reference, _) in self.rows.items():
             actual.setText(str(positions.get(name, "—")))
             target.setText(str(targets.get(name, "—")))
             reference.setText("Not configured" if name not in c.motors.axes else
@@ -670,6 +768,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.header.set_status(status, "error" if c.fault else "active" if c.armed else "neutral")
             self._last_status = status
         ready = not self._blocked() and self.ports is None and not self._live_owner
+        self.limits_button.setEnabled(ready and c.station is not None and not c.active)
         self.compass.track(positions.get("turn"), targets.get("turn"),
                            connected=self._job != "Disconnect" and c.connected,
                            zeroed="turn" in c.homed, moving=bool(c.active and "turn" in c.targets),
@@ -687,6 +786,7 @@ class MainWindow(QtWidgets.QMainWindow):
         enabled = self.arm.isEnabled() and c.armed
         # Keep keyboard focus in the count fields during short polling cycles.
         for key, panel in self.controls.items():
+            panel.speed.setEnabled(ready and panel.speed.scale is not None and not c.active)
             pending = self.confirm_home == key or bool(self.ghost.keys() & set(panel.names))
             panel.update_enabled(enabled and bool(panel.axis.count()), self._job == "Poll" and c.armed, pending)
         has_xy = bool({"x", "y"} & c.motors.axes.keys())

@@ -165,6 +165,30 @@ class XYZController:
         self.problem = "" if station.axes else "Not configured. Choose a motor in Ports and save."
         self._reset_display()
 
+    def _save_speeds(self, settings):
+        settings.save()
+        self.settings = settings
+        self.station = replace(self.station, settings=settings)
+
+    @exclusive
+    def save_speed(self, group, raw):
+        self.station.speeds[group].check(raw, self.settings.speed_limits[group])
+        self._save_speeds(replace(self.settings, **{f"{group}_velocity_raw": raw}))
+
+    @exclusive
+    def save_speed_limits(self, limits):
+        updated = self.settings.speed_limits.copy()
+        for group, pair in limits.items():
+            self.station.speeds[group].raw_bounds(pair)
+            updated[group] = list(pair)
+        self._save_speeds(replace(self.settings, speed_limits=updated))
+
+    def _check_speed(self, group, raw):
+        try:
+            self.station.speeds[group].check(raw, self.settings.speed_limits[group])
+        except ValueError as exc:
+            raise HardwareError(str(exc)) from exc
+
     @property
     def connected(self):
         bound = self.motors.bound.copy()
@@ -487,20 +511,20 @@ class XYZController:
 
     def _move(self, targets, *, jog_start=None):
         self._validate(targets)
-        motion = self.station.motion
-        speeds = dict(x=motion.changer_speed, y=motion.changer_speed,
-                      z=self.settings.z_velocity_raw, turn=motion.turner_speed)
+        group = "xy" if set(targets) <= set(XY) else next(iter(targets))
+        speed = self.settings.velocity(group)
+        self._check_speed(group, speed)
 
         def execute():
             if jog_start is not None and self.positions[next(iter(targets))] != jog_start:
                 raise HardwareError("Position changed before jog. Check the axis before retrying.")
             if set(targets) <= set(XY):
-                self._move_xy(targets, speeds)
+                self._move_xy(targets, speed)
                 return
             for name, target in targets.items():
                 self._validate(targets)
                 client, axis = self._bound(name)
-                result = client.move_motor(axis, target, speeds[name], wait_for_stop=True)
+                result = client.move_motor(axis, target, speed, wait_for_stop=True)
                 self._read()
                 tolerance = 9 if name == "turn" else 150
                 if not result.success or abs(self.positions[name] - target) > tolerance:
@@ -509,10 +533,10 @@ class XYZController:
                     raise HardwareError("Lift position disagrees with the top switch.")
         self._run("Moving", targets, execute)
 
-    def _move_xy(self, targets, speeds):
+    def _move_xy(self, targets, speed):
         """VB6 ChangerMotortoHole (XY table): MoveMotorAbsoluteXY X without waiting,
         then Y, so both travel together; if either ends more than 2% of OneStep
-        off, repeat each at half ChangerSpeed (waiting); still off is an error."""
+        off, repeat each at half the configured speed (waiting) if allowed."""
         motion = self.station.motion
         tolerance = abs(motion.one_step) * .02
 
@@ -527,16 +551,18 @@ class XYZController:
         for name, target in targets.items():
             client, axis = self._bound(name)
             self._ready()
-            client.move_motor(axis, target, speeds[name], wait_for_stop=False)
+            client.move_motor(axis, target, speed, wait_for_stop=False)
             dispatched.append((client, axis))
         for client, axis in dispatched:
             client.wait_for_motor_stop(axis)
         missed = off()
         if missed:
+            retry = round(.5 * speed)
+            self._check_speed("xy", retry)
             for name, target in targets.items():
                 self._validate(targets)
                 client, axis = self._bound(name)
-                client.move_motor(axis, target, round(.5 * speeds[name]), wait_for_stop=True)
+                client.move_motor(axis, target, retry, wait_for_stop=True)
             missed = off()
         if missed:
             detail = ", ".join(f"{name.upper()} at {self.positions[name]} (target {target})"
