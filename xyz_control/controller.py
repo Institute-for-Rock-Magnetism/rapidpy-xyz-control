@@ -9,7 +9,7 @@ import time
 from rapid_main.config import AppConfig
 from rapid_main.twin import TwinFeed, TwinStore, geometry_from_config
 from rapid_main.twin.model import AxisSample, ChangerReading, Mode, MotionPhase, Provenance, Source, ValueKind
-from rapidpy_common.hardware import HardwareError, MotorSerialClient, check_home_travel, motor_status_words
+from rapidpy_common.hardware import HardwareError, check_home_travel, motor_status_words
 from rapidpy_common.hardware_safety import HardwareSafetyError
 from rapidpy_common.startup_closeout import describe_pending
 try:
@@ -21,6 +21,7 @@ except ModuleNotFoundError as exc:
 
 from .settings import load_settings
 from .station import AXES, Station, count
+from .telemetry import Telemetry, TelemetryClient
 
 APP_ID = "xyz_control"
 STALE_S = 2.0
@@ -63,6 +64,14 @@ def exclusive(method):
 
 
 class StationMotors(MotorSafety):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.telemetry = Telemetry()
+
+    def _verify(self, names):
+        with self.telemetry.paused():
+            super()._verify(names)
+
     def verify_connections(self):
         self._verify(list(self.bound))
 
@@ -72,7 +81,8 @@ class StationMotors(MotorSafety):
         for name, entry in state["profile"].get("axes", {}).items():
             if name not in self.axes or entry.get("port") != self.axes[name].port:
                 raise HardwareSafetyError("Restore the original station motor map before recovery.")
-        super().recover(state)
+        with self.telemetry.paused():
+            super().recover(state)
 
 
 class XYZController:
@@ -93,6 +103,7 @@ class XYZController:
         if self.station and not axes:
             self.problem = "Not configured. Choose a motor in Ports and save."
         self.motors = StationMotors(APP_ID, axes, store=store, client_factory=client_factory or self._client)
+        self.telemetry = self.motors.telemetry
         self._lane = Lock()
         self._cancel = Event()
         self._cancel.set()
@@ -134,7 +145,7 @@ class XYZController:
                 content = payload.rstrip() if direction != "ERROR" else f"{detail} {payload!r}"
                 self.home_trace(f"{label} {direction} {content}")
 
-        client = MotorSerialClient(config=self.station.motion, trace=trace)
+        client = TelemetryClient(config=self.station.motion, trace=trace)
         return client
 
     @exclusive
@@ -148,6 +159,7 @@ class XYZController:
         settings.save()
         self.settings, self.station = settings, station
         self.motors.axes = station.axes
+        self.telemetry.clear()
         self.problem = "" if station.axes else "Not configured. Choose a motor in Ports and save."
         self._reset_display()
 
@@ -210,6 +222,7 @@ class XYZController:
             self.motors.disconnect(self.motors.bound)
             raise
         self.fault = ""
+        self.telemetry.start(self)
 
     def _set_lift_torques(self):
         """Mirror VB6 MotorCommConnect for the lift: right after the port opens (and
@@ -259,6 +272,8 @@ class XYZController:
 
     @exclusive
     def disconnect(self):
+        self.telemetry.shutdown()
+        self.telemetry.mark(self.motors.bound.copy(), gap="Disconnected")
         self._invalidate()
         self.motors.disconnect(self.motors.bound)
         self._reset_display()
@@ -337,7 +352,7 @@ class XYZController:
             raise HardwareError("Connect the motors and wait for the active operation.")
         lines = []
         number = self._stop_number
-        with self.motors.store.operation_lease():
+        with self.telemetry.paused(), self.motors.store.operation_lease():
             for name in self.station.axes:
                 if self._stopping.is_set() or self._stop_number != number:
                     break
@@ -370,6 +385,7 @@ class XYZController:
 
     def stop(self):
         self.request_stop()
+        requested = time.monotonic()
 
         def halt(item):
             name, axis = item
@@ -391,6 +407,7 @@ class XYZController:
                 self.fault = "Halt unverified. " + ", ".join(errors)
                 raise HardwareSafetyError(self.fault)
         finally:
+            self.telemetry.mark(self.motors.bound.copy(), gap="STOP ALL", event="Stop request", timestamp=requested)
             self._stopping.clear()
 
     def _ready(self):
@@ -430,19 +447,30 @@ class XYZController:
         self._ready()
         self.active = label
         self.targets = dict(targets)
+        axes = {name: self.station.axes[name] for name in targets}
+        action = "Home" if label == "Homing" else "Move"
         try:
             def checked():
                 self._ready()
                 self._read()  # second admission check under the journal's operation lease
                 self._ready()
-                operation()
+                self.telemetry.mark(axes, event=f"{action} start")
+                self.telemetry.executing.set()
+                try:
+                    operation()
+                finally:
+                    # The journal context now stops and verifies every axis.
+                    self.telemetry.executing.clear()
             self.motors.run_motion(label, tuple(self.station.axes), checked, self._cancel,
                                    targets=targets, **parameters)
         except Exception as exc:
+            self.telemetry.mark(axes, event=f"{action} interrupted")
             if self.armed:
                 self.fault = str(exc)
             self._invalidate()
             raise
+        else:
+            self.telemetry.mark(axes, event=f"{action} stop")
         finally:
             self.active = ""
             self.targets = {}

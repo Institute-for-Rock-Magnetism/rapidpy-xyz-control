@@ -34,6 +34,7 @@ class Tray(StageScene):
 
     def __init__(self, station):
         super().__init__(1, 100)
+        self.setMinimumSize(260, 242)
         self.actual = self.target = self.origin = self.load = None
         self.dragging = self.moving = False
         self.setFocusPolicy(Qt.StrongFocus)
@@ -61,6 +62,11 @@ class Tray(StageScene):
     @property
     def centers(self):
         return self._hole_centers()
+
+    def _cup_label_rect(self, point, radius):
+        # Keep three-digit cup numbers and LOAD legible in the compact card.
+        rect = super()._cup_label_rect(point, radius)
+        return rect.adjusted(-10, -3, 10, 3)
 
     def transform(self):
         rect, scale = self._layout_rect()

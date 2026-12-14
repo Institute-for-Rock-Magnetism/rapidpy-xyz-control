@@ -15,6 +15,7 @@ from rapidpy_common.widgets import ConsolePanel, GlassBanner, TelemetryStrip
 from rapidpy_common.workspace import CardSpec, CardWorkspace
 
 from .controller import APP_ID, XYZController
+from .graphs import GraphCard
 from .ports import PortsDialog
 from .station import AXES, conflicts
 from .views import Cutaway, Tray
@@ -37,21 +38,77 @@ def button(text, callback, style=""):
     return item
 
 
-class TwinPanel(QtWidgets.QWidget):
-    """Keep both views legible in a narrow or re-docked card."""
+class MotionPanel(QtWidgets.QWidget):
+    """Each axis group owns its edit fields, confirmation and preview."""
 
-    def __init__(self):
+    def __init__(self, window, group):
         super().__init__()
-        self.views = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.LeftToRight, self)
-        self.views.setContentsMargins(6, 4, 6, 6)
+        self.group = group
+        self.names = ("x", "y") if group == "xy" else (group,)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(10, 5, 10, 6)
+        layout.setSpacing(4)
+        self.commands = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(self.commands)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(5)
+        self.axis = QtWidgets.QComboBox()
+        self.axis.setAccessibleName("Jog or go-to axis")
+        self.step = QtWidgets.QSpinBox()
+        self.step.setRange(1, 2**31 - 1)
+        self.step.setAccessibleName("Jog step in counts")
+        self.destination = QtWidgets.QSpinBox()
+        self.destination.setRange(-(2**31), 2**31 - 1)
+        self.destination.setAccessibleName("Absolute target in counts")
+        grid.addWidget(self.axis, 0, 0)
+        grid.addWidget(self.step, 0, 1)
+        grid.addWidget(button("Jog −", lambda: window._jog(self, -1)), 0, 2)
+        grid.addWidget(button("Jog +", lambda: window._jog(self, 1)), 0, 3)
+        grid.addWidget(QtWidgets.QLabel("Target"), 1, 0)
+        grid.addWidget(self.destination, 1, 1)
+        grid.addWidget(button("Go to", lambda: window._move({self.axis.currentData(): self.destination.value()})), 1, 2)
+        title = {"xy": "Home XY", "z": "Home Z", "turn": "Set turn zero"}[group]
+        self.home = button(title, lambda: window._home(group))
+        grid.addWidget(self.home, 1, 3)
+        if group == "z":
+            self.landmark = QtWidgets.QComboBox()
+            self.landmark.setAccessibleName("Lift landmark")
+            grid.addWidget(self.landmark, 2, 0, 1, 2)
+            grid.addWidget(button("Preview landmark", lambda: window.preview(
+                {"z": self.landmark.currentData()}, self.landmark.currentText())), 2, 2, 1, 2)
+        for action in self.commands.findChildren(QtWidgets.QPushButton):
+            action.setObjectName("compactBtn")
+        layout.addWidget(self.commands)
+        row = QtWidgets.QHBoxLayout()
+        self.summary = QtWidgets.QLabel("No pending target")
+        self.summary.setWordWrap(True)
+        self.move_button = button("Move", window.commit, "accent")
+        self.cancel_button = button("Cancel · Esc", window.cancel, "compactBtn")
+        row.addWidget(self.summary, 1)
+        row.addWidget(self.move_button)
+        row.addWidget(self.cancel_button)
+        layout.addLayout(row)
+        layout.addStretch()
 
-    def eventFilter(self, watched, event):
-        # A horizontal layout has a minimum width wider than a narrow card.
-        # Observe the viewport, which can shrink past that minimum.
-        if event.type() == QtCore.QEvent.Resize:
-            box = QtWidgets.QBoxLayout
-            self.views.setDirection(box.TopToBottom if watched.width() < 600 else box.LeftToRight)
-        return super().eventFilter(watched, event)
+    def configure(self, controller, cutaway):
+        self.axis.clear()
+        for name in self.names:
+            if name in controller.motors.axes:
+                self.axis.addItem(name.title() if name == "turn" else name.upper(), name)
+        if self.group == "xy":
+            self.home.setText("Home " + "".join(self.axis.itemText(i) for i in range(self.axis.count())))
+        self.step.setValue(controller.settings.jog_step_raw if self.group == "z" and controller.settings else 10)
+        if self.group == "z":
+            self.landmark.clear()
+            for count, label in sorted(getattr(cutaway, "stops", {}).items(), reverse=True):
+                self.landmark.addItem(f"{label}  ·  {count}", count)
+
+    def update_enabled(self, enabled, polling, pending):
+        self.commands.setEnabled(enabled or polling)
+        for action in self.commands.findChildren(QtWidgets.QPushButton):
+            action.setEnabled(enabled)
+        self.move_button.setEnabled(enabled and pending)
+        self.cancel_button.setEnabled(pending)
 
 
 class VerifiedCloseout(MotorCloseoutGuard):
@@ -103,23 +160,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tray = Tray(self.controller.station)
         self.tray.refused.connect(self._refused)
         self.cutaway = Cutaway(self.presenter, self.controller.station)
-        self.twins = TwinPanel()
         for surface in (self.tray, self.cutaway):
-            self.twins.views.addWidget(surface, 1)
             surface.preview.connect(self.preview)
             surface.commit.connect(self.commit)
             surface.cancel.connect(self.cancel)
-        self.track = QtWidgets.QCheckBox("Auto-track")
-        self.track.setChecked(True)
-        self.workspace = CardWorkspace([
-            CardSpec("twins", "Tray and lift", self.twins, ("left", 0), min_width=320,
-                     header_actions=(self.track,)),
-            CardSpec("controls", "Motion · encoder counts", self._controls(), ("right", 0),
-                     min_width=374, min_height=380),
-            CardSpec("console", "Console", self.console, ("right", 1), min_height=140,
-                     header_actions=self.console.header_actions(), scrollable=False),
-        ], default_splits={"columns": .62, "right": .69}, collapsible_side=False)
-        self.workspace.cards["twins"].body.viewport().installEventFilter(self.twins)
+        self._build_tabs()
         strip = TelemetryStrip()
         self.connection = button("Connect", self._connect)
         self.arm = QtWidgets.QCheckBox("Motion armed")
@@ -131,20 +176,18 @@ class MainWindow(QtWidgets.QMainWindow):
         for widget in (self.connection, self.arm, self.stop_button):
             strip.add_safety_action(widget)
         self.header = install_glass_shell(
-            self, self.workspace, title=TITLE, subtitle="Crosshair · actual     Gold ring · target",
+            self, self.tabs, title=TITLE, subtitle="Crosshair · actual     Gold ring · target",
             badge="Bench-untested", banner=[self.safety, self.warning], telemetry_strip=strip, margins=8)
         self.status_button = button("Motor status", lambda: self._start("Motor status", self.controller.motor_status),
                                     "compactBtn")
         self.header.trailing.addWidget(self.status_button)
         self.ports_button = button("Ports", self._ports, "compactBtn")
         self.header.trailing.addWidget(self.ports_button)
-        self.header.trailing.addWidget(button("Reset layout", self.workspace.reset, "compactBtn"))
+        self.reset_button = button("Reset layout", lambda: self.workspace.reset(), "compactBtn")
+        self.header.trailing.addWidget(self.reset_button)
         self.escape = QtGui.QShortcut(Qt.Key_Escape, self)
         self.escape.activated.connect(self.cancel)
-        record = layout_store.load_layout(self.layout_path, card_keys=self.workspace.specs)
-        if record:
-            self.workspace.restore(record)
-        layout_store.restore_window_geometry(self, record, (1260, 830))
+        self._restore_layout()
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self._poll)
@@ -159,6 +202,100 @@ class MainWindow(QtWidgets.QMainWindow):
         self._configured()
         self._show_pending()
         self.refresh()
+
+    def _build_tabs(self):
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setObjectName("diagTabs")
+        self.workspaces = {}
+        self.consoles = {}
+        self.controls = {}
+        self.graphs = {}
+        self.control_pages = {}
+        self.confirm_home = ""
+        self.track_xy = QtWidgets.QCheckBox("Auto-track")
+        self.track_xy.setChecked(True)
+        self.track = QtWidgets.QCheckBox("Auto-track")
+        self.track.setChecked(True)
+
+        def graph(name, row=0):
+            panel = GraphCard(self.controller.telemetry, name)
+            self.graphs[name or "all"] = panel
+            title = f"{name.title()} telemetry" if name else "All motors"
+            return CardSpec(name or "all", title, panel, ("right", row), min_width=540 if name else 650,
+                            min_height=255, header_actions=panel.header, scrollable=False)
+
+        def console(key, side="left", row=1):
+            view = self.console if key == "overview" else ConsolePanel()
+            if view is not self.console:
+                view.edit.setDocument(self.console.edit.document())
+            self.consoles[key] = view
+            return CardSpec("console", "Console", view, (side, row), min_height=103, min_width=412,
+                            header_actions=view.header_actions(), scrollable=False)
+
+        def controls(group, row):
+            panel = self.controls[group] = MotionPanel(self, group)
+            page = self.control_pages[group] = QtWidgets.QStackedWidget()
+            page.addWidget(panel)
+            message = QtWidgets.QLabel("Not configured — set in Ports")
+            message.setObjectName("panelTitle")
+            message.setAlignment(Qt.AlignCenter)
+            page.addWidget(message)
+            label = "Turn" if group == "turn" else group.upper()
+            return CardSpec("controls", f"{label} controls · encoder counts", page, ("left", row),
+                            min_width=438, min_height=166 if group != "z" else 208)
+
+        def add(key, title, cards, **splits):
+            space = CardWorkspace(cards, default_splits=splits, collapsible_side=False,
+                                  max_per_col=3 if len(cards) > 4 else 2)
+            self.workspaces[key] = space
+            self.tabs.addTab(space, title)
+
+        add("overview", "Overview", [
+            CardSpec("axes", "Axes · encoder counts", self._axis_table(), ("left", 0), min_height=185),
+            console("overview"), graph(None),
+        ], columns=.36, left=.37)
+        add("xy", "XY stage", [
+            CardSpec("tray", "Tray", self.tray, ("left", 0), min_height=285, header_actions=(self.track_xy,)),
+            controls("xy", 1), console("xy", row=2), graph("x"), graph("y", 1),
+        ], columns=.40, left=.51, left_lower=.58, right=.5)
+        add("z", "Z lift", [
+            CardSpec("lift", "Lift cutaway", self.cutaway, ("left", 0), min_height=330,
+                     header_actions=(self.track,)),
+            controls("z", 1), graph("z"), console("z", "right"),
+        ], columns=.38, left=.63, right=.73)
+        add("turn", "Rotator", [
+            controls("turn", 0), console("turn"), graph("turn"),
+        ], columns=.38, left=.36)
+        self.home_xy = self.controls["xy"].home
+        self.home_z = self.controls["z"].home
+        self.turn_zero = self.controls["turn"].home
+
+    @property
+    def workspace(self):
+        return self.tabs.currentWidget()
+
+    def _restore_layout(self):
+        record = layout_store.load_tabbed_layout(self.layout_path, self.workspaces)
+        if record:
+            for key, space in self.workspaces.items():
+                space.restore(record["workspaces"][key])
+            self.tabs.setCurrentWidget(self.workspaces[record["selected"]])
+        layout_store.restore_window_geometry(self, record, (1260, 830))
+        self.tabs.currentChanged.connect(self._tab_changed)
+
+    def _tab_changed(self, index):
+        self.cancel()
+        # Qt normally wraps a shared plain-text document to its widest
+        # editor, even when that editor is on a hidden tab.
+        console = self.workspace.specs["console"].body
+        edit = console.edit
+        document = edit.document()
+        document.setDocumentLayout(QtWidgets.QPlainTextDocumentLayout(document))
+        edit.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        edit.setLineWrapMode(QtWidgets.QPlainTextEdit.WidgetWidth)
+        if console.autoscroll_button.isChecked():
+            bar = edit.verticalScrollBar()
+            bar.setValue(bar.maximum())
 
     def _show_pending(self):
         status = self.controller.pending()
@@ -193,13 +330,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _configured(self):
         axes = self.controller.motors.axes
         self.xy_available = {"x", "y"} <= axes.keys()
-        xy = "".join(k.upper() for k in ("x", "y") if k in axes)
-        self.home_xy.setText(f"Home {xy or 'XY'}")
         self.tray.setEnabled(self.xy_available)
         self.cutaway.setEnabled("z" in axes)
-        self.axis.clear()
-        for name in axes:
-            self.axis.addItem(name.title() if name == "turn" else name.upper())
+        for key, panel in self.controls.items():
+            panel.configure(self.controller, self.cutaway)
+            self.control_pages[key].setCurrentIndex(0 if panel.axis.count() else 1)
+        for graph in self.graphs.values():
+            graph.configured = set(axes)
+            graph.pause.setChecked(False)
         if self.controller.station:
             profile = self.controller.station
             self._log(profile.sources)
@@ -211,7 +349,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._notice = message
         self.refresh()
 
-    def _controls(self):
+    def _axis_table(self):
         body = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(body)
         layout.setContentsMargins(6, 8, 6, 8)
@@ -226,62 +364,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 grid.addWidget(cell, row, col)
             self.rows[key] = cells[1:]
         layout.addLayout(grid)
-        self.commands = QtWidgets.QWidget()
-        actions = QtWidgets.QGridLayout(self.commands)
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.setHorizontalSpacing(4)
-        self.axis = QtWidgets.QComboBox()
-        self.axis.setAccessibleName("Jog or go-to axis")
-        self.step = QtWidgets.QSpinBox()
-        self.step.setRange(1, 2**31 - 1)
-        self.step.setValue(10)
-        self.axis.currentTextChanged.connect(self._axis_changed)
-        self.step.setFixedWidth(86)
-        self.axis.setFixedWidth(86)
-        self.step.setAccessibleName("Jog step in counts")
-        self.destination = QtWidgets.QSpinBox()
-        self.destination.setRange(-(2**31), 2**31 - 1)
-        self.destination.setAccessibleName("Absolute target in counts")
-        actions.addWidget(self.axis, 0, 0)
-        actions.addWidget(self.step, 0, 1)
-        actions.addWidget(button("Jog −", lambda: self._jog(-1)), 0, 2)
-        actions.addWidget(button("Jog +", lambda: self._jog(1)), 0, 3)
-        actions.addWidget(QtWidgets.QLabel("Target"), 1, 0)
-        actions.addWidget(self.destination, 1, 1, 1, 2)
-        actions.addWidget(button("Go to", self._goto), 1, 3)
-        self.home_z = button("Home Z", lambda: self._home("z"))
-        self.home_xy = button("Home XY", lambda: self._home("xy"))
-        self.turn_zero = button("Set turn zero", lambda: self._home("turn"))
-        actions.addWidget(self.home_z, 2, 0)
-        actions.addWidget(self.home_xy, 2, 1)
-        actions.addWidget(self.turn_zero, 2, 2, 1, 2)
-        for action in self.commands.findChildren(QtWidgets.QPushButton):
-            action.setObjectName("compactBtn")
-        layout.addWidget(self.commands)
-        self.summary = QtWidgets.QLabel()
-        self.summary.setWordWrap(True)
-        layout.addWidget(self.summary)
-        row = QtWidgets.QHBoxLayout()
-        self.move_button = button("Move", self.commit, "accent")
-        self.cancel_button = button("Cancel · Esc", self.cancel)
-        row.addWidget(self.move_button)
-        row.addWidget(self.cancel_button)
-        layout.addLayout(row)
-        hint = QtWidgets.QLabel("Click a cup or drag a marker to preview. Double-click a cup to move. "
-                                "Use ↑ / ↓ or the wheel on the lift to adjust, then Enter to move.")
-        hint.setWordWrap(True)
-        hint.setObjectName("hint")
-        layout.addWidget(hint)
-        layout.addStretch()
-        self.confirm_home = ""
-        self.cancel()
         return body
-
-    def _axis_changed(self, label):
-        self.step.setValue(self.controller.settings.jog_step_raw if label == "Z" else 10)
 
     def _log(self, message, level="info"):
         self.console.append_line(message, level)
+        for view in self.consoles.values():
+            if view is not self.console and view.autoscroll_button.isChecked():
+                bar = view.edit.verticalScrollBar()
+                bar.setValue(bar.maximum())
 
     def _busy(self):
         """Any worker job, including the background position poll."""
@@ -379,7 +469,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cancel()
 
         def verify():
-            result = self._lifecycle.recover_now()
+            with self.controller.telemetry.paused():
+                result = self._lifecycle.recover_now()
             if not result.ok:
                 raise RuntimeError(result.message)
         self._start("Verify stopped in place", verify)
@@ -395,8 +486,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._notice = ""
         self.ghost = target.copy()
         values = "   ".join(f"{k.upper()} {v}" for k, v in target.items())
-        self.summary.setText(f"{label}   ·   {values}")
-        self.move_button.setText("Confirm XY move" if label == "Free XY" else "Move")
+        panel = self.controls["z" if "z" in target else "xy"]
+        panel.summary.setText(f"{label}   ·   {values}")
+        panel.move_button.setText("Confirm XY move" if label == "Free XY" else "Move")
         self.refresh()
 
     def cancel(self):
@@ -404,8 +496,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.confirm_home = ""
         self.tray.origin = None
         self.cutaway.dragging = self.tray.dragging = False
-        self.summary.setText("No pending target")
-        self.move_button.setText("Move")
+        for panel in self.controls.values():
+            panel.summary.setText("No pending target")
+            panel.move_button.setText("Move")
         if hasattr(self, "header"):
             self.refresh()
 
@@ -429,10 +522,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self._start("Home Z", lambda: self.controller.home("z"))
             return
         self.confirm_home = name
-        self.summary.setText("Confirm the rod is empty and clear for XY homing."
+        panel = self.controls[name]
+        panel.summary.setText("Confirm the rod is empty and clear for XY homing."
                              if name == "xy" else "Confirm the stationary turn axis is at physical zero. "
                              "This relabels the encoder here.")
-        self.move_button.setText("Confirm home" if name == "xy" else "Confirm zero")
+        panel.move_button.setText("Confirm home" if name == "xy" else "Confirm zero")
         self.refresh()
 
     def _move(self, target):
@@ -440,13 +534,10 @@ class MainWindow(QtWidgets.QMainWindow):
         label = "Move " + "  ".join(f"{k.upper()} {v}" for k, v in target.items())
         self._start(label, lambda: self.controller.move(target))
 
-    def _goto(self):
-        self._move({self.axis.currentText().lower(): self.destination.value()})
-
-    def _jog(self, direction):
+    def _jog(self, panel, direction):
         self.cancel()
-        name = self.axis.currentText().lower()
-        delta = self.step.value() * direction
+        name = panel.axis.currentData()
+        delta = panel.step.value() * direction
         self._start(f"Jog {name.upper()} {delta:+}", lambda: self.controller.jog(name, delta))
 
     def stop(self):
@@ -469,22 +560,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh()
 
     def _follow(self, changed):
-        if not self.track.isChecked() or self.tray.dragging or self.cutaway.dragging:
+        if self.tray.dragging or self.cutaway.dragging:
             return
-        if self.workspace.collapsed["twins"]:
-            self.workspace.toggle("twins")
-        scroll = self.workspace.cards["twins"].body
-        if "z" in changed or "turn" in changed:
-            surface = self.cutaway
+        for key, card, surface, track, axes in (
+            ("xy", "tray", self.tray, self.track_xy, {"x", "y"}),
+            ("z", "lift", self.cutaway, self.track, {"z", "turn"}),
+        ):
+            if not track.isChecked() or not axes.intersection(changed):
+                continue
+            space = self.workspaces[key]
+            if space.collapsed[card]:
+                space.toggle(card)
             point = surface.point(surface.actual)
-            if "turn" in changed and "z" not in changed:
+            if key == "z" and "turn" in changed and "z" not in changed:
                 point = QtCore.QPointF(surface.width() / 2, 25)
-        else:
-            surface = self.tray
-            point = surface.point(surface.actual)
-        if point is not None:
-            p = surface.mapTo(self.twins, point.toPoint())
-            scroll.ensureVisible(p.x(), p.y(), 70, 65)
+            if point is not None:
+                space.cards[card].body.ensureVisible(round(point.x()), round(point.y()), 70, 65)
 
     def refresh(self):
         c = self.controller
@@ -530,16 +621,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.arm.setEnabled(ready and c.connected and not c.fault and not stale)
         enabled = self.arm.isEnabled() and c.armed
         # Keep keyboard focus in the count fields during short polling cycles.
-        self.commands.setEnabled(enabled or (self._job == "Poll" and c.armed))
-        for action in self.commands.findChildren(QtWidgets.QPushButton):
-            action.setEnabled(enabled)
+        for key, panel in self.controls.items():
+            pending = self.confirm_home == key or bool(self.ghost.keys() & set(panel.names))
+            panel.update_enabled(enabled and bool(panel.axis.count()), self._job == "Poll" and c.armed, pending)
         has_xy = bool({"x", "y"} & c.motors.axes.keys())
         self.home_xy.setEnabled(enabled and has_xy and "z" in c.motors.axes)
         self.home_z.setEnabled(enabled and "z" in c.motors.axes)
         self.turn_zero.setEnabled(enabled and "turn" in c.motors.axes)
-        pending = bool(self.ghost or self.confirm_home)
-        self.move_button.setEnabled(enabled and pending)
-        self.cancel_button.setEnabled(pending)
         message = c.problem or c.fault or self._notice
         if c.fault:
             message += " Verify stopped, then disconnect and reconnect."
@@ -562,10 +650,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._notice = message
         self._log(message, "error")
         self._show_pending()
+        self.controller.telemetry.closing.clear()
         self.timer.start()
         self.refresh()
 
     def closeEvent(self, event):
+        self.controller.telemetry.closing.set()
         if not self._guard.closing and (self.controller.motors.bound or self._busy()):
             self.timer.stop()
             self.stop()
@@ -576,7 +666,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if event.isAccepted():
             self.timer.stop()
             self.display_timer.stop()
-            record = dict(self.workspace.snapshot(), version=layout_store.LAYOUT_VERSION,
+            self.controller.telemetry.shutdown()
+            for graph in self.graphs.values():
+                graph.dispose()
+            record = dict(version=layout_store.TABBED_VERSION,
+                          selected=list(self.workspaces)[self.tabs.currentIndex()],
+                          workspaces={k: space.snapshot() for k, space in self.workspaces.items()},
                           geometry=list(self.normalGeometry().getRect()), maximized=self.isMaximized())
             layout_store.save_layout(self.layout_path, record)
 
