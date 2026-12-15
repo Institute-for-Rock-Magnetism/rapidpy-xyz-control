@@ -165,6 +165,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller = controller or XYZController()
         self.layout_path = layout_path or station_data_directory("xyz_control") / "layout.json"
         self.ghost = {}
+        self.ghost_load = False
         self._job = ""
         self._queued = None  # one operator action waiting for the background poll
         self.ask_home_all = self._ask_home_all
@@ -654,6 +655,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.confirm_home = ""
         self._notice = ""
         self.ghost = target.copy()
+        self.ghost_load = label == "LOAD"
         values = "   ".join(f"{k.upper()} {v}" for k, v in target.items())
         panel = self.controls["turn" if "turn" in target else "z" if "z" in target else "xy"]
         panel.summary.setText(f"{label}   ·   {values}")
@@ -664,6 +666,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.speed_dialog:
             self.speed_dialog.reject()
         self.ghost = {}
+        self.ghost_load = False
         self.confirm_home = ""
         self.tray.origin = None
         self.cutaway.dragging = self.tray.dragging = False
@@ -685,6 +688,10 @@ class MainWindow(QtWidgets.QMainWindow):
             name = self.confirm_home
             self.cancel()
             self._start(f"Reference {name.upper()}", lambda: self.controller.home(name, confirmed=True))
+        elif self.ghost and self.ghost_load:
+            # VB6 Load button: a switch search to the corner, not an absolute move.
+            self.cancel()
+            self._start("Move to LOAD", self.controller.move_to_load)
         elif self.ghost:
             self._move(self.ghost)
 

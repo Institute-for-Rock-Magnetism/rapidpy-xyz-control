@@ -153,6 +153,9 @@ def _projection(settings, rapid):
     return motion, table, geometry, "Cutaway · " + ", ".join(sources)
 
 
+ALIGN_STEPS = .1
+
+
 @dataclass(frozen=True)
 class Station:
     axes: dict[str, MotorAxisConfig]
@@ -198,11 +201,23 @@ class Station:
             raise ValueError("Check XYZ speed limits and raw velocities.")
         return cls(axes, motion, table, geometry, limits, speeds, settings, sources)
 
-    def observed_slot(self, positions):
+    def align_reach(self):
+        """Counts within which X and Y count as at a cup or LOAD: 10% of OneStep
+        (about 100 counts, 1.3 mm). Short XY moves settle about 40 counts off,
+        and VB6 accepted that: its XY slop check compares unset variables and
+        never fires, and ConvertPosToHoleXY matches within 1000 counts."""
+        return abs(self.motion.one_step) * ALIGN_STEPS
+
+    def near(self, positions, target):
         try:
-            return self.table.slot_from_xy_counts(positions["x"], positions["y"])
-        except (ValueError, KeyError):
-            return None
+            return all(count(positions[k]) and abs(positions[k] - target[k]) <= self.align_reach()
+                       for k in ("x", "y"))
+        except (KeyError, TypeError):
+            return False
+
+    def observed_slot(self, positions):
+        matches = [slot for slot, x, y in self.table.xy_positions if self.near(positions, {"x": x, "y": y})]
+        return matches[0] if len(matches) == 1 else None
 
     def target(self, slot):
         x, y = self.table.xy_target(slot)

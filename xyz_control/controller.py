@@ -579,7 +579,11 @@ class XYZController:
                 self._validate(targets)
                 client, axis = self._bound(name)
                 client.move_motor(axis, target, retry, wait_for_stop=True)
-            missed = off()
+            off()
+        # VB6 retries above 2% of OneStep but never fails an XY move (its check
+        # compares unset variables). RapidPy still fails one that misses the cup.
+        missed = {name: target for name, target in targets.items()
+                  if abs(self.positions[name] - target) > self.station.align_reach()}
         if missed:
             detail = ", ".join(f"{name.upper()} at {self.positions[name]} (target {target})"
                                for name, target in missed.items())
@@ -611,26 +615,7 @@ class XYZController:
         # 50 ms until all are set, so X and Y travel together. Negative switches
         # first (X bit 4 / Y bit 5), then positive (X bit 5 / Y bit 6).
         for phase, distance in enumerate((motion.xy_neg_homing_distance, motion.xy_pos_homing_distance)):
-            self._read()
-            self._clearance()
-            moving = {}
-            for name in names:
-                if self._switches(name)[phase] != 0:
-                    start = self.positions[name]
-                    if not count(start + distance):
-                        raise HardwareError("XY homing travel would overflow.")
-                    client, axis = self._bound(name)
-                    self._ready()
-                    result = client.move_motor(axis, distance, motion.changer_speed, wait_for_stop=False,
-                                               stop_enable=(-1 if name == "x" else -2) - phase,
-                                               stop_condition=0, relative_mode=True)
-                    moving[name] = [start, start, time.monotonic(), result.reply]
-            self._await_xy_switches(moving, phase)
-            self._read()
-            self._clearance()
-            for name in names:
-                if self._switches(name)[phase] != 0:
-                    raise HardwareError(f"{name.upper()} did not reach its reference switch.")
+            self._seek_switches(names, phase, distance)
             if phase == 0:
                 corner = self.positions.copy()
         # The old LOAD corner is a pair of switches, not XY home. Translate
@@ -650,6 +635,45 @@ class XYZController:
                 raise HardwareError("XY switches or counts disagree with calibrated home.")
         if names == XY:
             self.load_counts = offsets
+
+    def _seek_switches(self, names, phase, distance):
+        """One VB6 switch pass: dispatch every axis still off its switch without
+        waiting (MoveMotorXY ... False, stop on the switch input), then poll the
+        switches together. Phase 0 is the negative/LOAD corner (X bit 4, Y bit 5),
+        phase 1 the positive home switches (X bit 5, Y bit 6)."""
+        motion = self.station.motion
+        self._read()
+        self._clearance()
+        moving = {}
+        for name in names:
+            if self._switches(name)[phase] != 0:
+                start = self.positions[name]
+                if not count(start + distance):
+                    raise HardwareError("XY switch travel would overflow.")
+                client, axis = self._bound(name)
+                self._ready()
+                result = client.move_motor(axis, distance, motion.changer_speed, wait_for_stop=False,
+                                           stop_enable=(-1 if name == "x" else -2) - phase,
+                                           stop_condition=0, relative_mode=True)
+                moving[name] = [start, start, time.monotonic(), result.reply]
+        self._await_xy_switches(moving, phase)
+        self._read()
+        self._clearance()
+        for name in names:
+            if self._switches(name)[phase] != 0:
+                raise HardwareError(f"{name.upper()} did not reach its reference switch.")
+
+    @exclusive
+    def move_to_load(self):
+        """VB6 MoveToCorner (the Load button): X and Y run -3,000,000 counts at
+        ChangerSpeed, each stopping on its negative switch. RapidPy keeps its lift
+        clearance, arming and timeout checks, and needs the measured LOAD corner."""
+        if self.load_counts is None or not set(XY) <= self.homed:
+            raise HardwareError("Home XY to measure the LOAD switches first.")
+        # Switch-bounded like homing, so the cup soft limits do not apply.
+        self._clearance()
+        self._run("Moving", self.load_counts,
+                  lambda: self._seek_switches(XY, 0, self.station.motion.xy_corner_distance))
 
     def _await_xy_switches(self, moving, phase):
         """Poll the dispatched XY axes together until each stops at its switch.
