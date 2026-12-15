@@ -26,6 +26,9 @@ def marker(painter, point, radius, *, ghost=False):
     painter.drawLine(point + Point(0, -radius), point + Point(0, radius))
 
 
+DISPLAY_SNAP = .1  # of OneStep (about 100 counts, 1.3 mm)
+
+
 class Tray(StageScene):
     preview = QtCore.Signal(dict, str)
     commit = QtCore.Signal()
@@ -79,6 +82,8 @@ class Tray(StageScene):
             if values == self.load:
                 return self._loading_cup_center()
             slot = self.station.observed_slot(values)
+            if slot is None:
+                slot = self.display_slot(values)
             if slot is not None:
                 return self.centers[slot]
             if self.fit is not None:
@@ -87,6 +92,15 @@ class Tray(StageScene):
                 return Point(min(max(point.x(), rect.left()), rect.right()),
                              min(max(point.y(), rect.top()), rect.bottom()))
         return None
+
+    def display_slot(self, values):
+        """The cup the cross is drawn on. Wider than the 2% OneStep motion check
+        (home sits ~40 counts from cup 46), so a stage resting in a cup reads as
+        centred there. Display only: rings and readiness keep observed_slot."""
+        reach = abs(self.station.motion.one_step) * DISPLAY_SNAP
+        off, slot = min(((max(abs(values["x"] - x), abs(values["y"] - y)), slot)
+                         for slot, x, y in self.station.table.xy_positions), default=(None, None))
+        return slot if off is not None and off <= reach and slot in self.centers else None
 
     def _current_marker_point(self):
         return self.point(self.actual)
