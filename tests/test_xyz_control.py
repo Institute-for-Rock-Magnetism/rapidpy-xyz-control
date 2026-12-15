@@ -15,6 +15,7 @@ from rapidpy_common.twin.model import Axis
 from rapidpy_common.hardware import HardwareError
 from rapidpy_common.hardware_safety import HardwareSafetyError, HardwareSafetyStore
 from rapidpy_common.layout_store import load_tabbed_layout
+from xyz_control.controller import XYZController
 from xyz_fakes import GuiRig, Rig
 from rapidpy_common.tests.af_fakes import other_process
 
@@ -32,6 +33,14 @@ class ControllerTests(Rig, unittest.TestCase):
         self.assertFalse(self.c.armed)
         self.c.disconnect()
         self.assertFalse(self.c.motors.bound)
+
+    def test_moves_beside_the_usb234_valves_with_the_station_safety_file(self):
+        motors = XYZController().motors  # the store the installed app uses
+        with motors.store.valves.operation_lease():
+            with motors.store.operation_lease():
+                pass
+            with self.assertRaises(HardwareSafetyError), HardwareSafetyStore(motors.store.path).operation_lease():
+                self.fail("Only XYZ Control may run beside the valves.")
 
     def test_duplicate_and_ambiguous_local_settings_fail_closed(self):
         import json

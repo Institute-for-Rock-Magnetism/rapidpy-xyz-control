@@ -1,6 +1,6 @@
 """Manual four-axis control for a calibrated RAPID XY station."""
 
-__version__ = "4.1.0"  # XYZ Control's own release track
+__version__ = "4.1.1"  # XYZ Control's own release track
 
 from pathlib import Path
 import sys
