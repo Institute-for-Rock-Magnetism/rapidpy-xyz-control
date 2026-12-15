@@ -568,8 +568,7 @@ class XYZController:
             self._ready()
             client.move_motor(axis, target, speed, wait_for_stop=False)
             dispatched.append((client, axis))
-        for client, axis in dispatched:
-            client.wait_for_motor_stop(axis)
+        self._await_xy_stop(dispatched)
         missed = off()
         if missed:
             retry = round(.5 * speed)
@@ -588,6 +587,29 @@ class XYZController:
             detail = ", ".join(f"{name.upper()} at {self.positions[name]} (target {target})"
                                for name, target in missed.items())
             raise HardwareError(f"Unacceptable slop moving the XY table: {detail}.")
+
+    def _await_xy_stop(self, dispatched, timeout_s=120.0):
+        """VB6 WaitForMotorStop polls one axis but ChangerHole reads X and Y on
+        every pass. Poll both together (each with the 5-count rule and a zero
+        velocity) so the display and twin follow both axes as they travel."""
+        history = {axis.motor_id: [2**7, -(2**7)] for _, axis in dispatched}
+        pending = list(dispatched)
+        deadline = time.monotonic() + timeout_s
+        while pending:
+            time.sleep(.05)
+            for client, axis in list(pending):
+                client._check_motion_cancel(axis)
+                position, velocity = client.read_registers(axis, (1, 7))
+                client._notify_position(axis, position)
+                old1, old0 = history[axis.motor_id]
+                if (old1 == old0 == position or (abs(old1 - old0) < 5 and abs(old0 - position) < 5)) \
+                        and velocity == 0:
+                    client.stop(axis)
+                    pending.remove((client, axis))
+                history[axis.motor_id] = [old0, position]
+            if pending and time.monotonic() > deadline:
+                names = ", ".join(axis.name for _, axis in pending)
+                raise HardwareError(f"Timed out waiting for {names} to stop.")
 
     @exclusive
     def jog(self, name, delta):
@@ -699,6 +721,7 @@ class XYZController:
                 client, axis = self._bound(name)
                 switch_hit = self._switches(name)[phase] == 0
                 position, velocity = client.read_registers(axis, (1, 7))
+                client._notify_position(axis, position)  # live display and twin
                 if switch_hit:
                     if velocity == 0:
                         del moving[name]

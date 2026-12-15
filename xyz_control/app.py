@@ -85,8 +85,13 @@ class MotionPanel(QtWidgets.QWidget):
             grid.addWidget(jog_plus, 3, 1)
             grid.addWidget(QtWidgets.QLabel("Target · counts"), 4, 0, 1, 2)
             grid.addWidget(self.destination, 5, 0, 1, 2)
-            grid.addWidget(go, 6, 0)
-            grid.addWidget(self.home, 6, 1)
+            if group == "z":
+                # Home Z leads the lift controls, full width.
+                grid.addWidget(go, 6, 0, 1, 2)
+                layout.addWidget(self.home)
+            else:
+                grid.addWidget(go, 6, 0)
+                grid.addWidget(self.home, 6, 1)
             for col in (0, 1):
                 grid.setColumnStretch(col, 1)
         else:
@@ -130,6 +135,9 @@ class MotionPanel(QtWidgets.QWidget):
         if self.group == "xy":
             self.home.setText("Home " + "".join(self.axis.itemText(i) for i in range(self.axis.count())))
         self.step.setValue(controller.settings.jog_step_raw if self.group == "z" and controller.settings else 10)
+        if self.group == "z" and controller.station and "z" in controller.station.limits:
+            # Typed targets stop at home (the top switch) like drags do.
+            self.destination.setRange(*controller.station.limits["z"])
         if self.group == "z":
             self.landmark.clear()
             for count, label in sorted(getattr(cutaway, "stops", {}).items(), reverse=True):
@@ -902,5 +910,14 @@ def main() -> int:
     set_app_icon(app, "xyz_control_icon.png", assets)
     window = MainWindow()
     window.show()
+    from rapidpy_common.updates import add_update_button, update_config
+
+    # Check only: on the station the installer switches versions.
+    window._updater = add_update_button(
+        window, update_config(app=APP_ID, app_name="RapidPy XYZ Control"),
+        busy_reason=lambda: ("Disconnect the motors before updating."
+                             if window.controller.motors.bound else None),
+    )
+    window._updater.start()
     return app.exec()
 

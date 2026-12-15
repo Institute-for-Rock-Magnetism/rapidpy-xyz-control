@@ -69,6 +69,8 @@ class Settings:
         finally:
             temp.unlink(missing_ok=True)
 
+DEFAULT_Z_CM_PER_S = 5.0  # lift speed until the operator saves another
+
 
 def _motor_sections(path):
     """Never hand unrelated sections (or their contents in parse errors) to ConfigParser."""
@@ -103,8 +105,8 @@ def _snapshot(**data):
     motion = data["controller"]
     data.setdefault("xy_velocity_raw", motion["changer_speed"])
     data.setdefault("turn_velocity_raw", motion["turner_speed"])
+    scales = speed_scales(motion, data["calibrations"], data["lift_counts_per_cm"])
     if "speed_limits" not in data:
-        scales = speed_scales(motion, data["calibrations"], data["lift_counts_per_cm"])
         data["speed_limits"] = {key: scale.default_limits() for key, scale in scales.items()}
     return Settings(**data)
 
@@ -149,7 +151,7 @@ def load_settings():
     measurement = integer(motor.get("MeasPos"), z.get("target_raw", 0))
     controller = asdict(motion)
     lift = speed_scales(controller, cups, parsed.updown_motor_1cm)["z"]
-    default_z = min(lift.cap, lift.to_raw(1.)) if lift.counts_per_unit else motion.lift_speed_slow
+    default_z = min(lift.cap, lift.to_raw(DEFAULT_Z_CM_PER_S)) if lift.counts_per_unit else motion.lift_speed_slow
     settings = _snapshot(
         ports=ports, addresses=addresses, settings_path=source, calibrations=cups,
         xy_home=[parsed.xy_home_x, parsed.xy_home_y], controller=controller,

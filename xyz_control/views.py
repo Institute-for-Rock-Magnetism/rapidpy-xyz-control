@@ -168,7 +168,11 @@ class Tray(StageScene):
             self.dragging = False
 
 
+HOME_SNAP_PX = 18
+
+
 class Cutaway(TwinCutawayWidget):
+    font_scale = 1.35  # every cutaway label, ruler and landmark
     preview = QtCore.Signal(dict, str)
     commit = QtCore.Signal()
     cancel = QtCore.Signal()
@@ -186,7 +190,7 @@ class Cutaway(TwinCutawayWidget):
         self.station = station
         if station:
             self.scale = next(a.unit_per_count for a in station.geometry.axes if a.axis == Axis.LIFT)
-            self.stops = {0: "Top"}
+            self.stops = {0: "Home"}
             z = station.settings
             for raw, label in ((z.pickup_raw, "Pickup"), (z.dropoff_raw, "Dropoff"),
                                (z.target_raw, "Target"), (z.susceptibility_meter_raw, "Susceptibility")):
@@ -212,22 +216,34 @@ class Cutaway(TwinCutawayWidget):
             return
         with QtGui.QPainter(self) as painter:
             painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            painter.setFont(self._scaled_font(11, bold=True))
             for raw, ghost in ((self.actual, False), (self.target, True)):
                 pt = self.point(raw)
                 if pt is not None:
                     marker(painter, pt, 11 if ghost else 7, ghost=ghost)
                     if ghost:
                         label = f"Z {raw}  {self.stops.get(raw, '')}"
-                        rect = QtCore.QRectF(6, pt.y() - 27, painter.fontMetrics().horizontalAdvance(label)+14, 23)
+                        height = painter.fontMetrics().height() + 8
+                        rect = QtCore.QRectF(6, pt.y() - height - 4, painter.fontMetrics().horizontalAdvance(label)+14,
+                                             height)
                         painter.fillRect(rect, QtGui.QColor(TOKENS.panel_opaque))
                         painter.drawText(rect, Qt.AlignCenter, label)
 
+    def clamp(self, raw):
+        """Never preview a lift target above home (the top switch) or below the floor."""
+        low, high = self.station.limits["z"]
+        return min(max(raw, low), high)
+
     def _select(self, y):
         tr = self.last_transform
-        raw = round((tr.z_top_cm - (y - tr.top_y) / tr.px_per_cm) / self.scale)
-        nearest = min(self.stops, key=lambda pos: abs(pos - raw))
-        if abs(self.point(nearest).y() - y) <= 8:
-            raw = nearest
+        raw = self.clamp(round((tr.z_top_cm - (y - tr.top_y) / tr.px_per_cm) / self.scale))
+        home = self.point(0)
+        if home is not None and y - home.y() <= HOME_SNAP_PX:
+            raw = 0  # at, above or near home
+        else:
+            nearest = min(self.stops, key=lambda pos: abs(pos - raw))
+            if abs(self.point(nearest).y() - y) <= 8:
+                raw = nearest
         self.preview.emit({"z": raw}, self.stops.get(raw, "Lift"))
 
     def mousePressEvent(self, event):
@@ -252,7 +268,7 @@ class Cutaway(TwinCutawayWidget):
     def nudge(self, direction):
         pos = self.target if self.target is not None else self.actual
         if pos is not None:
-            raw = pos + direction
+            raw = self.clamp(pos + direction)
             self.preview.emit({"z": raw}, self.stops.get(raw, "Lift"))
 
     def wheelEvent(self, event):
