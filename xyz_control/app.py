@@ -913,8 +913,12 @@ def main() -> int:
     from rapidpy_common.updates import add_update_button, update_config
 
     # Check only: on the station the installer switches versions.
+    from . import __version__
+
     window._updater = add_update_button(
-        window, update_config(app=APP_ID, app_name="RapidPy XYZ Control"),
+        window, update_config(app=APP_ID, app_name="RapidPy XYZ Control",
+                              repo="Institute-for-Rock-Magnetism/rapidpy-xyz-control"),
+        version=__version__,
         busy_reason=lambda: ("Disconnect the motors before updating."
                              if window.controller.motors.bound else None),
     )
