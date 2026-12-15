@@ -29,6 +29,12 @@ class TelemetryClient(MotorSerialClient):
         finally:
             self._reader.allowed = None
 
+    def cancel_stop(self, axis):
+        # HLT disables the SilverMax driver until EMD or a power cycle, so later
+        # moves are ACKed but never turn the motor. VB6 sends HLT only from its
+        # manual HALT! button; every automatic stop is STP.
+        return self.stop_immediately(axis)
+
     def query_ascii(self, command):
         allowed = getattr(self._reader, "allowed", None)
         if allowed is None:

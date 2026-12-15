@@ -240,7 +240,8 @@ class XYZController:
                 client, _ = self._bound(name)
                 client.set_position_observer(self._in_motion)
                 if name == "z":
-                    self._set_lift_torques()
+                    self._set_lift_torques()  # VB6: straight after the ACK delay
+                self._enable_driver(name)
             self.motors.verify_connections()
             self._read()
             self.home_switches = self._home_switch_state()
@@ -249,6 +250,15 @@ class XYZController:
             raise
         self.fault = ""
         self.telemetry.start(self)
+
+    def _enable_driver(self, name):
+        """A HLT (an older STOP ALL, another app, or the HALT! button) leaves the
+        driver disabled: moves are ACKed ('* 10') but the motor never turns, and
+        only EMD or a power cycle restores it. Reconnecting re-enables it."""
+        client, axis = self._bound(name)
+        client.enable_driver(axis)
+        if self.home_trace is not None:
+            self.home_trace(f"{name.upper()} {axis.port} driver enabled (TTP 146, EMD 227)")
 
     def _set_lift_torques(self):
         """Mirror VB6 MotorCommConnect for the lift: right after the port opens (and
@@ -415,11 +425,13 @@ class XYZController:
 
         def halt(item):
             name, axis = item
+            # STP immediate keeps the driver enabled and holding (a disabled lift
+            # driver lets the shaft turn freely). HLT only if STP is not ACKed.
             try:
-                self.motors.clients[axis.port].halt(axis)
+                self.motors.clients[axis.port].stop_immediately(axis)
             except Exception as exc:
                 try:
-                    self.motors.clients[axis.port].stop(axis)
+                    self.motors.clients[axis.port].halt(axis)
                 except Exception as fallback:
                     return f"{name}: {exc} (fallback stop failed: {fallback})"
                 return f"{name}: {exc}"
@@ -436,11 +448,14 @@ class XYZController:
             self.telemetry.mark(self.motors.bound.copy(), gap="STOP ALL", event="Stop request", timestamp=requested)
             self._stopping.clear()
 
-    def _ready(self):
+    def _require_motion_enabled(self):
         if not self.armed or self._stopping.is_set():
             raise HardwareError("Motion armed must be on.")
         if self.fault or not self.connected:
             raise HardwareError("Connect and verify motor status.")
+
+    def _ready(self):
+        self._require_motion_enabled()
         if self.stale:
             raise HardwareError("Stale reading. Wait for fresh motor positions.")
 
@@ -560,6 +575,7 @@ class XYZController:
             retry = round(.5 * speed)
             self._check_speed("xy", retry)
             for name, target in targets.items():
+                self._read()
                 self._validate(targets)
                 client, axis = self._bound(name)
                 client.move_motor(axis, target, retry, wait_for_stop=True)
@@ -636,36 +652,44 @@ class XYZController:
             self.load_counts = offsets
 
     def _await_xy_switches(self, moving, phase):
-        """Poll the dispatched XY axes together until each reaches its switch.
+        """Poll the dispatched XY axes together until each stops at its switch.
 
         Fails (and the journal context halts every axis) on STOP or disarm, on
         losing the lift's top switch, after XY_SWITCH_TIMEOUT_S, or when an axis
         stops short of its switch for XY_STALL_S."""
         # Real time: these bound physical travel, independent of the display clock.
         deadline = time.monotonic() + XY_SWITCH_TIMEOUT_S
+        switch_hit_at = {}
         while moving:
             time.sleep(.05)  # VB6 DelayTime 0.05
-            self._ready()
-            if "z" in self.motors.bound:
-                client, axis = self._bound("z")
-                if client.check_internal_status(axis, 4) != 1:
-                    raise HardwareError("Lift left its top switch during XY homing.")
+            # The last idle scan ages during a sweep. Check live feedback here.
+            self._require_motion_enabled()
+            client, axis = self._bound("z")
+            if client.check_internal_status(axis, 4) != 1:
+                raise HardwareError("Lift left its top switch during XY homing.")
             now = time.monotonic()
+            if now >= deadline:
+                raise HardwareError("Timed out during "
+                                    f"{'negative' if phase == 0 else 'positive'}-limit XY homing pass.")
             for name in list(moving):
                 client, axis = self._bound(name)
-                if self._switches(name)[phase] == 0:
-                    del moving[name]
+                switch_hit = self._switches(name)[phase] == 0
+                position, velocity = client.read_registers(axis, (1, 7))
+                if switch_hit:
+                    if velocity == 0:
+                        del moving[name]
+                        continue
+                    switch_hit_at.setdefault(name, now)
+                if name in switch_hit_at:
+                    if now - switch_hit_at[name] >= XY_STALL_S:
+                        raise HardwareError(f"{name.upper()} did not settle at its reference switch.")
                     continue
                 start, last, since, reply = moving[name]
-                position = client.read_position(axis)
                 if position != last:
                     moving[name] = [start, position, now, reply]
                 elif now - since >= XY_STALL_S:
                     check_home_travel(client, axis, name.upper(), start, position, reply)
                     raise HardwareError(f"{name.upper()} stopped at {position} before its reference switch.")
-            if moving and now > deadline:
-                raise HardwareError("Timed out during "
-                                    f"{'negative' if phase == 0 else 'positive'}-limit XY homing pass.")
 
     @exclusive
     def home(self, name, *, confirmed=False):
