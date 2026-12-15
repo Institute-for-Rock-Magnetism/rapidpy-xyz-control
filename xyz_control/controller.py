@@ -6,9 +6,9 @@ from threading import Event, Lock
 import math
 import time
 
-from rapid_main.config import AppConfig
-from rapid_main.twin import TwinFeed, TwinStore, geometry_from_config
-from rapid_main.twin.model import AxisSample, ChangerReading, Mode, MotionPhase, Provenance, Source, ValueKind
+from rapidpy_common.config import AppConfig
+from rapidpy_common.twin import TwinFeed, TwinStore, geometry_from_config
+from rapidpy_common.twin.model import AxisSample, ChangerReading, Mode, MotionPhase, Provenance, Source, ValueKind
 from rapidpy_common.hardware import HardwareError, check_home_travel, motor_status_words
 from rapidpy_common.hardware_safety import HardwareSafetyError
 from rapidpy_common.startup_closeout import describe_pending

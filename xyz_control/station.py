@@ -2,12 +2,12 @@
 from dataclasses import dataclass, replace
 import re
 
-from rapid_main.config import AppConfig, serial_port_key
-from rapid_main.hardware_contracts import _build_motor_controller_config
-from rapid_main.queue_station import QueueStationGeometry
-from rapid_main.twin import geometry_from_config
-from rapid_main.twin.geometry import positive
-from rapid_main.twin.model import Axis, StationKind, TwinGeometry
+from rapidpy_common.config import AppConfig, serial_port_key
+from rapidpy_common.motor_config import build_motor_controller_config
+from rapidpy_common.queue_station import QueueStationGeometry
+from rapidpy_common.twin import geometry_from_config
+from rapidpy_common.twin.geometry import positive
+from rapidpy_common.twin.model import Axis, StationKind, TwinGeometry
 from rapidpy_common.hardware import MotorAxisConfig, MotorControllerConfig
 from rapidpy_common.sample_tray import TRAY_CENTER_DROP_HOLE
 
@@ -92,7 +92,7 @@ def _projection(settings, rapid):
     cfg.motion.meas_pos = settings.target_raw
     cfg.motion.sample_bottom = settings.pickup_raw
     cfg.motion.sample_top = settings.pickup_raw + s.controller["sample_height"]
-    motion = _build_motor_controller_config(cfg)
+    motion = build_motor_controller_config(cfg)
     if s.xy_positions:
         table = QueueStationGeometry.from_config(cfg, use_xy_table=True)
     else:

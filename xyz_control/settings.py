@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
-from rapid_main.config import serial_port_key
+from rapidpy_common.config import serial_port_key
 from rapidpy_common.hardware import sample_dropoff_position
 
 from .speed import speed_scales

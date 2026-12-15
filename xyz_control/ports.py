@@ -2,7 +2,7 @@
 from PySide6 import QtWidgets
 from serial.tools import list_ports
 
-from rapid_main.config import AppConfig, serial_port_key
+from rapidpy_common.config import AppConfig, serial_port_key
 from rapidpy_common.tokens import TOKENS
 from rapidpy_common.widgets import ContentComboBox, GlassBanner
 

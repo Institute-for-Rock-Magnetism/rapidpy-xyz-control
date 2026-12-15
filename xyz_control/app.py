@@ -5,7 +5,7 @@ import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from rapid_main.panels.twin_presenter import TwinPresenter
+from rapidpy_common.twin_presenter import TwinPresenter
 from rapidpy_common import gui_gc, layout_store
 from rapidpy_common.glass import apply_glassmorphism_theme, install_glass_shell
 from rapidpy_common.hardware import HardwareError

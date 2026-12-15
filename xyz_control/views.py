@@ -2,8 +2,8 @@
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from rapid_main.panels.twin_cutaway import TwinCutawayWidget
-from rapid_main.twin.model import Axis
+from rapidpy_common.twin_cutaway import TwinCutawayWidget
+from rapidpy_common.twin.model import Axis
 from rapidpy_common.tokens import TOKENS
 
 try:
