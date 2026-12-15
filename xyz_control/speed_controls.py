@@ -1,4 +1,6 @@
 """Manual speed editors. The raw integer remains authoritative across display rounding."""
+import math
+
 from PySide6 import QtCore, QtWidgets
 
 from rapidpy_common.tokens import TOKENS
@@ -6,9 +8,10 @@ from rapidpy_common.widgets import GlassBanner
 
 
 class CalibratedSpeed(QtWidgets.QDoubleSpinBox):
-    def textFromValue(self, value):
-        whole, separator, fraction = super().textFromValue(value).partition(self.locale().decimalPoint())
-        return whole + separator + fraction.rstrip("0").ljust(2, "0")
+    def __init__(self, group):
+        super().__init__()
+        self.setDecimals(1)
+        self.setSingleStep(1 if group == "turn" else .1)
 
 
 class SpeedRow(QtWidgets.QWidget):
@@ -18,9 +21,7 @@ class SpeedRow(QtWidgets.QWidget):
         super().__init__()
         self.group = group
         self.scale = None
-        self.physical = CalibratedSpeed()
-        self.physical.setDecimals(6)
-        self.physical.setSingleStep(1 if group == "turn" else .1)
+        self.physical = CalibratedSpeed(group)
         self.raw = QtWidgets.QSpinBox()
         self.raw.setGroupSeparatorShown(True)
         self.raw.setSuffix(" raw counts/s")
@@ -28,14 +29,19 @@ class SpeedRow(QtWidgets.QWidget):
         layout = QtWidgets.QGridLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setVerticalSpacing(1)
+        compact = group in ("xy", "z")
         layout.addWidget(QtWidgets.QLabel("Speed"), 0, 0)
         for col, (field, units) in enumerate(((self.physical, "calibrated"), (self.raw, "raw counts/s")), 1):
             field.setAccessibleName(f"{group.upper()} speed in {units}")
             field.setKeyboardTracking(False)
             field.lineEdit().textEdited.connect(lambda _, f=field: self._preview(f))
             field.editingFinished.connect(self._restore_preview)
-            layout.addWidget(field, 0, col)
-        layout.addWidget(self.allowed, 1, 0, 1, 3)
+            if compact:
+                layout.addWidget(field, col, 0)
+            else:
+                layout.addWidget(field, 0, col)
+        self.allowed.setWordWrap(compact)
+        layout.addWidget(self.allowed, 3 if compact else 1, 0, 1, -1)
         self.physical.valueChanged.connect(lambda value: self.changed.emit(self._raw_value(value)))
         self.raw.valueChanged.connect(self.changed)
 
@@ -81,20 +87,21 @@ class SpeedRow(QtWidgets.QWidget):
         with QtCore.QSignalBlocker(self.physical), QtCore.QSignalBlocker(self.raw):
             self.physical.setSuffix(" " + scale.unit)
             self.physical.setSpecialValueText("" if valid else "Choose speed")
-            self.raw.setSpecialValueText("" if valid else f"{raw} (blocked)")
-            self.physical.setRange(limits[0] if valid else limits[0] - 1e-6, limits[1])
+            self.raw.setSpecialValueText("" if valid else f"{raw:,} (blocked)")
+            self.physical.setRange(limits[0] if valid else limits[0] - .1, limits[1])
             self.raw.setRange(self.first if valid else self.first - 1, last)
             self.physical.setValue(scale.physical(raw) if valid else self.physical.minimum())
             self.raw.setValue(raw if valid else self.first - 1)
-        text = f"Allowed {limits[0]:.7g}–{limits[1]:.7g} {scale.unit}"
+        text = f"Allowed {limits[0]:.1f}–{limits[1]:.1f} {scale.unit}"
+        separator = "  ·  " if self.group == "turn" else "\n"
         if not valid:
-            text += "  ·  Saved speed outside limits"
+            text += separator + "Saved speed outside limits"
         elif self.group == "turn":
             text += f"  ·  {scale.rev_per_second(raw):.5g} rev/s"
         elif scale.reference_only:
-            text += "  ·  Reference only, no pitch"
+            text += separator + "Reference only, no pitch"
         else:
-            text += f"  ·  {self.first:,}–{last:,} raw"
+            text += f"\n{self.first:,}–{last:,} raw"
         self.allowed.setText(text)
         self.allowed.setToolTip(f"{self.first:,}–{last:,} raw counts/s")
 
@@ -109,8 +116,13 @@ class SpeedLimitsDialog(QtWidgets.QDialog):
         grid.setContentsMargins(16, 16, 16, 16)
         grid.setSpacing(10)
         self.fields = {}
+        self.originals = {}
         for col, label in enumerate(("Speed limits", "Minimum", "Maximum", "Hard maximum")):
-            grid.addWidget(QtWidgets.QLabel(label), 0, col)
+            grid.addWidget(QtWidgets.QLabel(label), 0, col,
+                           QtCore.Qt.AlignCenter if col else QtCore.Qt.AlignLeft)
+            if col:
+                grid.setColumnMinimumWidth(col, 130)
+                grid.setColumnStretch(col, 1)
         for row, (key, scale) in enumerate(controller.station.speeds.items(), 1):
             grid.addWidget(QtWidgets.QLabel(f"{key.upper()} · {scale.unit}"), row, 0)
             if not scale.counts_per_unit:
@@ -121,12 +133,16 @@ class SpeedLimitsDialog(QtWidgets.QDialog):
                 pair = ["", ""]
             self.fields[key] = fields = []
             for col, value in enumerate(pair, 1):
-                # Keep the exact cap on round trip. Never silently clamp a bad edit.
-                field = QtWidgets.QLineEdit(str(value))
+                field = CalibratedSpeed(key)
+                field.setRange(0, 2**31 - 1)
+                field.setAlignment(QtCore.Qt.AlignRight)
+                if type(value) in (int, float) and math.isfinite(value):
+                    field.setValue(value)
+                    self.originals[field] = (field.value(), value)
                 field.setAccessibleName(f"{key.upper()} " + ("minimum" if col == 1 else "maximum"))
                 grid.addWidget(field, row, col)
                 fields.append(field)
-            grid.addWidget(QtWidgets.QLabel(str(scale.physical(scale.cap))), row, 3)
+            grid.addWidget(QtWidgets.QLabel(f"{scale.physical(scale.cap):.1f}"), row, 3, QtCore.Qt.AlignCenter)
         grid.addWidget(QtWidgets.QLabel("A saved speed outside these limits blocks moves until edited."), 4, 0, 1, 4)
         self.warning = GlassBanner("warning")
         self.warning.hide()
@@ -140,11 +156,21 @@ class SpeedLimitsDialog(QtWidgets.QDialog):
         self.limits = {}
         try:
             for key, fields in self.fields.items():
-                try:
-                    pair = [float(f.text()) for f in fields]
-                except ValueError:
-                    raise ValueError(f"Enter two numbers for {key.upper()} speed limits.") from None
-                self.controller.station.speeds[key].raw_bounds(pair)
+                scale = self.controller.station.speeds[key]
+                cap = scale.physical(scale.cap)
+                pair = []
+                for field in fields:
+                    field.interpretText()
+                    value = field.value()
+                    # Preserve exact untouched endpoints (including the 0.05 Z minimum).
+                    displayed, exact = self.originals.get(field, (None, None))
+                    if value == displayed:
+                        value = exact
+                    elif field is fields[1] and value == round(cap, 1):
+                        # Only the rounded-up cap may overshoot. Reject larger edits.
+                        value = min(value, cap)
+                    pair.append(value)
+                scale.raw_bounds(pair)
                 self.limits[key] = pair
         except ValueError as exc:
             self.warning.set_text(str(exc))

@@ -47,13 +47,38 @@ class TurnDial(QtWidgets.QWidget):
         self.setMinimumSize(210, 210)
         self.setAccessibleName("Turn angle dial")
         self.setToolTip("Click or drag to preview. Hold Shift for 0.1°. Esc cancels.")
-        self.setCursor(Qt.CrossCursor)
-        self.dragging = False
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.end_drag()
         self.dimmed = True
         self.angle = None
         self.sweep = None
 
+    def end_drag(self):
+        self.dragging = False
+        self.grab_point = None
+        self.setCursor(Qt.CrossCursor)
+
+    def _target_tip(self, reach):
+        # Match the last lane of the painted path, even for a multi-turn target.
+        lane = min(3, max(0, math.ceil(abs(self.sweep) / 360) - 1))
+        end = radial(self.angle + self.sweep, reach * (1 - lane * .24))
+        if QtCore.QLineF(end, radial(self.angle, reach)).length() < 22:
+            end = radial(self.angle + self.sweep, reach - 23)
+        return end
+
+    def _on_needle(self, delta):
+        if self.sweep is None:
+            return False
+        tip = self._target_tip((min(self.width(), self.height()) / 2 - 6) * .57)
+        fraction = Point.dotProduct(delta, tip) / max(1., Point.dotProduct(tip, tip))
+        closest = tip * min(1., max(0., fraction))
+        return fraction > 0 and QtCore.QLineF(delta, closest).length() <= 12
+
     def _select(self, event):
+        # A press on a previously entered signed angle must not rewrap it.
+        if self.grab_point == event.position():
+            return
+        self.grab_point = None
         delta = event.position() - QtCore.QRectF(self.rect()).center()
         if math.hypot(delta.x(), delta.y()) < 8:
             return
@@ -68,16 +93,26 @@ class TurnDial(QtWidgets.QWidget):
             delta = event.position() - QtCore.QRectF(self.rect()).center()
             if math.hypot(delta.x(), delta.y()) <= min(self.width(), self.height()) / 2:
                 self.dragging = True
+                self.setCursor(Qt.ClosedHandCursor)
+                if self._on_needle(delta):
+                    self.grab_point = event.position()
                 self._select(event)
 
     def mouseMoveEvent(self, event):
-        if self.dragging and event.buttons() & Qt.LeftButton:
+        # Qt implicitly grabs the mouse from the accepted press until release.
+        if self.dragging:
             self._select(event)
 
     def mouseReleaseEvent(self, event):
         if self.dragging and event.button() == Qt.LeftButton:
             self._select(event)
-            self.dragging = False
+            self.end_drag()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.cancel.emit()
+        else:
+            super().keyPressEvent(event)
 
     def paintEvent(self, event):
         with QtGui.QPainter(self) as p:
@@ -117,7 +152,14 @@ class TurnDial(QtWidgets.QWidget):
             if self.angle is None:
                 return
             reach = r * .57
-            target_radius = self._path(p, reach) if self.sweep else reach
+            if self.sweep:
+                self._path(p, reach)
+            if self.sweep is not None:
+                end = self._target_tip(reach)
+                p.setPen(QtGui.QPen(Color(TOKENS.status_warning.border), 5))
+                p.drawLine(Point(), end)
+                p.setPen(QtGui.QPen(Color(TOKENS.highlight), 3))
+                p.drawLine(Point(), end)
             tip = radial(self.angle, reach)
             p.setPen(QtGui.QPen(ink, 3))
             p.drawLine(radial(self.angle, -.13*r), radial(self.angle, reach-8))
@@ -125,9 +167,6 @@ class TurnDial(QtWidgets.QWidget):
             p.drawEllipse(Point(), 6, 6)
             marker(p, tip, 8)
             if self.sweep is not None:
-                end = radial(self.angle + self.sweep, target_radius)
-                if QtCore.QLineF(end, tip).length() < 22:
-                    end = radial(self.angle + self.sweep, reach - 23)
                 p.setPen(QtGui.QPen(Color(TOKENS.status_warning.border), 5))
                 p.drawEllipse(end, 11, 11)
                 p.setPen(QtGui.QPen(Color(TOKENS.highlight), 3))
@@ -157,7 +196,6 @@ class TurnDial(QtWidgets.QWidget):
             remaining -= span
             if remaining <= 0:
                 break
-        return radius
 
 
 class Compass(QtWidgets.QWidget):
@@ -249,8 +287,8 @@ class Compass(QtWidgets.QWidget):
             item.setEnabled(connected)
         for control in (self.input, self.button, self.dial):
             control.setEnabled(available and ready)
-        if not self.dial.isEnabled():
-            self.dial.dragging = False
+        if self.dial.dragging and not self.dial.isEnabled():
+            self.dial.end_drag()
         self.counts.setText(f"{self.position} counts" if self.position is not None else "— counts")
         self.dial.angle = self.dial.sweep = None
         if self.referenced:

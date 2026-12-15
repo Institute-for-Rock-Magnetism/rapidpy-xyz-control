@@ -12,7 +12,7 @@ from rapidpy_common.paths import station_data_directory
 from rapidpy_common.resources import asset_directory
 from rapidpy_common.safety_ui import LifecycleRunner, SafetyBanner, lock_app_instance
 from rapidpy_common.ui import apply_window_bounds_guard, set_app_icon
-from rapidpy_common.widgets import ConsolePanel, GlassBanner, TelemetryStrip
+from rapidpy_common.widgets import ConsolePanel, ContentComboBox, GlassBanner, TelemetryStrip
 from rapidpy_common.workspace import CardSpec, CardWorkspace
 
 from .compass import Compass, turn_target
@@ -51,7 +51,10 @@ class MotionPanel(QtWidgets.QWidget):
         self.names = ("x", "y") if group == "xy" else (group,)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(10, 5, 10, 6)
-        layout.setSpacing(4)
+        sidebar = group != "turn"
+        layout.setSpacing(12 if sidebar else 4)
+        if group == "xy":
+            layout.addStretch()
         self.speed = SpeedRow(group)
         self.speed.changed.connect(lambda raw: window._save_speed(group, raw))
         layout.addWidget(self.speed)
@@ -59,7 +62,7 @@ class MotionPanel(QtWidgets.QWidget):
         grid = QtWidgets.QGridLayout(self.commands)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(5)
-        self.axis = QtWidgets.QComboBox()
+        self.axis = ContentComboBox()
         self.axis.setAccessibleName("Jog or go-to axis")
         self.step = QtWidgets.QSpinBox()
         self.step.setRange(1, 2**31 - 1)
@@ -67,22 +70,39 @@ class MotionPanel(QtWidgets.QWidget):
         self.destination = QtWidgets.QSpinBox()
         self.destination.setRange(-(2**31), 2**31 - 1)
         self.destination.setAccessibleName("Absolute target in counts")
-        grid.addWidget(self.axis, 0, 0)
-        grid.addWidget(self.step, 0, 1)
-        grid.addWidget(button("Jog −", lambda: window._jog(self, -1)), 0, 2)
-        grid.addWidget(button("Jog +", lambda: window._jog(self, 1)), 0, 3)
-        grid.addWidget(QtWidgets.QLabel("Target"), 1, 0)
-        grid.addWidget(self.destination, 1, 1)
-        grid.addWidget(button("Go to", lambda: window._move({self.axis.currentData(): self.destination.value()})), 1, 2)
+        jog_minus = button("Jog −", lambda: window._jog(self, -1))
+        jog_plus = button("Jog +", lambda: window._jog(self, 1))
+        go = button("Go to", lambda: window._move({self.axis.currentData(): self.destination.value()}))
         title = {"xy": "Home XY", "z": "Home Z", "turn": "Set turn zero"}[group]
         self.home = button(title, lambda: window._home(group))
-        grid.addWidget(self.home, 1, 3)
+        if sidebar:
+            grid.addWidget(QtWidgets.QLabel("Axis"), 0, 0)
+            grid.addWidget(self.axis, 0, 1)
+            grid.addWidget(QtWidgets.QLabel("Jog step · counts"), 1, 0, 1, 2)
+            grid.addWidget(self.step, 2, 0, 1, 2)
+            grid.addWidget(jog_minus, 3, 0)
+            grid.addWidget(jog_plus, 3, 1)
+            grid.addWidget(QtWidgets.QLabel("Target · counts"), 4, 0, 1, 2)
+            grid.addWidget(self.destination, 5, 0, 1, 2)
+            grid.addWidget(go, 6, 0)
+            grid.addWidget(self.home, 6, 1)
+            for col in (0, 1):
+                grid.setColumnStretch(col, 1)
+        else:
+            grid.addWidget(self.axis, 0, 0)
+            grid.addWidget(self.step, 0, 1)
+            grid.addWidget(jog_minus, 0, 2)
+            grid.addWidget(jog_plus, 0, 3)
+            grid.addWidget(QtWidgets.QLabel("Target"), 1, 0)
+            grid.addWidget(self.destination, 1, 1)
+            grid.addWidget(go, 1, 2)
+            grid.addWidget(self.home, 1, 3)
         if group == "z":
-            self.landmark = QtWidgets.QComboBox()
+            self.landmark = ContentComboBox()
             self.landmark.setAccessibleName("Lift landmark")
-            grid.addWidget(self.landmark, 2, 0, 1, 2)
+            grid.addWidget(self.landmark, 7, 0, 1, 2)
             grid.addWidget(button("Preview landmark", lambda: window.preview(
-                {"z": self.landmark.currentData()}, self.landmark.currentText())), 2, 2, 1, 2)
+                {"z": self.landmark.currentData()}, self.landmark.currentText())), 8, 0, 1, 2)
         for action in self.commands.findChildren(QtWidgets.QPushButton):
             action.setObjectName("compactBtn")
         layout.addWidget(self.commands)
@@ -91,8 +111,12 @@ class MotionPanel(QtWidgets.QWidget):
         self.summary.setWordWrap(True)
         self.move_button = button("Move", window.commit, "accent")
         self.cancel_button = button("Cancel · Esc", window.cancel, "compactBtn")
-        row.addWidget(self.summary, 1)
-        row.addWidget(self.move_button)
+        if sidebar:
+            layout.addWidget(self.summary)
+            row.addWidget(self.move_button, 1)
+        else:
+            row.addWidget(self.summary, 1)
+            row.addWidget(self.move_button)
         row.addWidget(self.cancel_button)
         layout.addLayout(row)
         layout.addStretch()
@@ -183,6 +207,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.home_all_button.setToolTip("Z to its top switch, then X and Y together (VB6 order). Any tab.")
         self.clearance = strip.add_kpi("top", "Top switch")
         self.slot = strip.add_kpi("slot", "Slot")
+        strip.layout().insertWidget(1, self.tab_bar)
         for widget in (self.connection, self.arm, self.home_all_button, self.stop_button):
             strip.add_safety_action(widget)
         self.header = install_glass_shell(
@@ -195,6 +220,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.header.trailing.addWidget(self.limits_button)
         self.ports_button = button("Ports", self._ports, "compactBtn")
         self.header.trailing.addWidget(self.ports_button)
+        self.console_button = button("Console", self._show_consoles, "compactBtn")
+        self.console_button.setCheckable(True)
+        self.header.trailing.addWidget(self.console_button)
         self.reset_button = button("Reset layout", lambda: self.workspace.reset(), "compactBtn")
         self.header.trailing.addWidget(self.reset_button)
         self.escape = QtGui.QShortcut(Qt.Key_Escape, self)
@@ -216,8 +244,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh()
 
     def _build_tabs(self):
-        self.tabs = QtWidgets.QTabWidget()
-        self.tabs.setObjectName("diagTabs")
+        self.tabs = QtWidgets.QStackedWidget()
+        self.tab_bar = QtWidgets.QTabBar()
+        self.tab_bar.setDrawBase(False)
+        self.tab_bar.setExpanding(False)
+        self.tab_bar.currentChanged.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.tab_bar.setCurrentIndex)
+        for key, step in (("Ctrl+Tab", 1), ("Ctrl+Shift+Tab", -1)):
+            shortcut = QtGui.QShortcut(QtGui.QKeySequence(key), self)
+            shortcut.activated.connect(lambda delta=step: self.tabs.setCurrentIndex(
+                (self.tabs.currentIndex() + delta) % self.tabs.count()))
         self.workspaces = {}
         self.consoles = {}
         self.controls = {}
@@ -244,7 +280,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return CardSpec("console", "Console", view, (side, row), min_height=103, min_width=412,
                             header_actions=view.header_actions(), scrollable=False)
 
-        def controls(group, row):
+        def controls(group):
             panel = self.controls[group] = MotionPanel(self, group)
             page = self.control_pages[group] = QtWidgets.QStackedWidget()
             page.addWidget(panel)
@@ -252,36 +288,48 @@ class MainWindow(QtWidgets.QMainWindow):
             message.setObjectName("panelTitle")
             message.setAlignment(Qt.AlignCenter)
             page.addWidget(message)
-            label = "Turn" if group == "turn" else group.upper()
-            return CardSpec("controls", f"{label} controls · encoder counts", page, ("left", row),
-                            min_width=454, min_height=220 if group != "z" else 255)
+            return page
+
+        def instrument(group, surface):
+            body = QtWidgets.QWidget()
+            layout = QtWidgets.QHBoxLayout(body)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+            layout.addWidget(surface, 1)
+            panel = controls(group)
+            panel.setMinimumWidth(230)
+            layout.addWidget(panel)
+            return body
 
         def add(key, title, cards, **splits):
-            space = CardWorkspace(cards, default_splits=splits, collapsible_side=False,
-                                  max_per_col=3 if len(cards) > 4 else 2)
+            space = CardWorkspace(cards, default_splits=splits, collapsible_side=False)
             self.workspaces[key] = space
-            self.tabs.addTab(space, title)
+            self.tabs.addWidget(space)
+            self.tab_bar.addTab(title)
 
         add("overview", "Overview", [
             CardSpec("axes", "Axes · encoder counts", self._axis_table(), ("left", 0), min_height=220),
             console("overview"), graph(None),
         ], columns=.43, left=.42)
         add("xy", "XY stage", [
-            CardSpec("tray", "Tray", self.tray, ("left", 0), min_height=285, header_actions=(self.track_xy,)),
-            controls("xy", 1), console("xy", row=2), graph("x"), graph("y", 1),
-        ], columns=.41, left=.45, left_lower=.66, right=.5)
+            CardSpec("tray", "Tray", instrument("xy", self.tray), ("left", 0),
+                     min_width=530, min_height=490, header_actions=(self.track_xy,)),
+            console("xy"), graph("x"), graph("y", 1),
+        ], columns=.56, left=.76, right=.5)
         add("z", "Z lift", [
-            CardSpec("lift", "Lift cutaway", self.cutaway, ("left", 0), min_height=330,
-                     header_actions=(self.track,)),
-            controls("z", 1), graph("z"), console("z", "right"),
-        ], columns=.4, left=.58, right=.73)
+            CardSpec("lift", "Z lift", instrument("z", self.cutaway), ("left", 0),
+                     min_width=530, min_height=450, header_actions=(self.track,)),
+            graph("z"), console("z", "right"),
+        ], columns=.54, right=.73)
         self.compass = Compass()
         self.compass.preview.connect(self._preview_turn)
         self.compass.input.valueChanged.connect(self._turn_edited)
         self.compass.dial.cancel.connect(self.cancel)
         add("turn", "Rotator", [
             CardSpec("compass", "Turn angle", self.compass, ("left", 0), min_width=455, min_height=310),
-            controls("turn", 1), graph("turn"), console("turn", "right"),
+            CardSpec("controls", "Turn controls · encoder counts", controls("turn"), ("left", 1),
+                     min_width=454, min_height=220),
+            graph("turn"), console("turn", "right"),
         ], columns=.47, left=.63, right=.69)
         self.home_xy = self.controls["xy"].home
         self.home_z = self.controls["z"].home
@@ -292,34 +340,19 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.tabs.currentWidget()
 
     def _restore_layout(self):
-        record = layout_store.load_tabbed_layout(self.layout_path, self.workspaces, upgrade=self._add_compass)
+        record = layout_store.load_tabbed_layout(self.layout_path, self.workspaces)
         if record:
             for key, space in self.workspaces.items():
                 space.restore(record["workspaces"][key])
             self.tabs.setCurrentWidget(self.workspaces[record["selected"]])
+        self.console_button.setChecked(bool(record and record.get("console_visible") is True))
+        self._show_consoles(self.console_button.isChecked())
         layout_store.restore_window_geometry(self, record, (1260, 830))
         self.tabs.currentChanged.connect(self._tab_changed)
 
-    def _add_compass(self, states):
-        """Upgrade the three-card Rotator in memory before strict layout validation."""
-        turn = states["turn"]
-        if not isinstance(turn, dict):
-            return
-        slots, collapsed = turn.get("slots"), turn.get("collapsed")
-        if (not isinstance(slots, dict) or not isinstance(collapsed, dict)
-                or collapsed.keys() != {"turn", "controls", "console"}):
-            return
-        for column in slots.values():
-            if isinstance(column, list) and len(column) == 1:
-                column.insert(0, "compass")
-                collapsed["compass"] = False
-                break
-        # Follow the new defaults for stations still using the original arrangement.
-        space = self.workspaces["turn"]
-        if (slots == {"left": ["controls", "console"], "right": ["compass", "turn"]}
-                and turn.get("splits") == dict(columns=.38, left=.36, right=.64)):
-            turn["slots"] = {side: keys.copy() for side, keys in space.default_slots.items()}
-            turn["splits"] = space.default_splits.copy()
+    def _show_consoles(self, visible):
+        for space in self.workspaces.values():
+            space.set_card_visible("console", visible)
 
     def _tab_changed(self, index):
         self.cancel()
@@ -403,7 +436,9 @@ class MainWindow(QtWidgets.QMainWindow):
             for col, cell in enumerate(cells):
                 grid.addWidget(cell, row, col)
             self.rows[key] = cells[1:]
+        grid.setVerticalSpacing(14)
         layout.addLayout(grid)
+        layout.addStretch(1)  # rows stay compact at the top of the card
         return body
 
     def _sync_speeds(self):
@@ -417,7 +452,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     raw = c.settings.velocity(group)
                     try:
                         scale.check(raw, c.settings.speed_limits[group])
-                        text = f"{scale.physical(raw):.6g} {scale.unit}"
+                        text = f"{scale.physical(raw):.1f} {scale.unit}"
                     except ValueError:
                         text = "Blocked"
                     text += f"\n{raw:,} raw"
@@ -628,7 +663,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.confirm_home = ""
         self.tray.origin = None
         self.cutaway.dragging = self.tray.dragging = False
-        self.compass.dial.dragging = False
+        self.compass.dial.end_drag()
         for panel in self.controls.values():
             panel.summary.setText("No pending target")
             panel.move_button.setText("Move")
@@ -691,7 +726,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._start(label, operation)
             return
         box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "High speed confirmation",
-                                    f"{label} at {scale.physical(raw):.4g} cm/s ({raw:,} raw counts/s)?",
+                                    f"{label} at {scale.physical(raw):.1f} cm/s ({raw:,} raw counts/s)?",
                                     QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, self)
         box.setDefaultButton(QtWidgets.QMessageBox.No)
         self._show_speed_dialog(box, lambda: self._start(label, operation))
@@ -732,7 +767,9 @@ class MainWindow(QtWidgets.QMainWindow):
             if key == "z" and "turn" in changed and "z" not in changed:
                 point = QtCore.QPointF(surface.width() / 2, 25)
             if point is not None:
-                space.cards[card].body.ensureVisible(round(point.x()), round(point.y()), 70, 65)
+                scroll = space.cards[card].body
+                point = surface.mapTo(scroll.widget(), point)
+                scroll.ensureVisible(round(point.x()), round(point.y()), 70, 65)
 
     def refresh(self):
         c = self.controller
@@ -835,6 +872,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for graph in self.graphs.values():
                 graph.dispose()
             record = dict(version=layout_store.TABBED_VERSION,
+                          console_visible=self.console_button.isChecked(),
                           selected=list(self.workspaces)[self.tabs.currentIndex()],
                           workspaces={k: space.snapshot() for k, space in self.workspaces.items()},
                           geometry=list(self.normalGeometry().getRect()), maximized=self.isMaximized())

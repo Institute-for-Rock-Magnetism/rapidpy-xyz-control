@@ -75,8 +75,8 @@ class SpeedScale:
         if (not isinstance(limits, (list, tuple)) or len(limits) != 2
                 or not all(type(v) in (int, float) for v in limits)
                 or not floor <= limits[0] < limits[1] <= ceiling):
-            raise ValueError(f"{self.group.upper()} speed limits require {floor:.10g} ≤ minimum "
-                             f"< maximum ≤ {ceiling:.10g} {self.unit} (1–{self.cap:,} raw).")
+            raise ValueError(f"{self.group.upper()} speed limits require a positive minimum "
+                             f"< maximum ≤ {ceiling:.1f} {self.unit} (1–{self.cap:,} raw).")
         low, high = limits
         first, last = self.to_raw(low), self.to_raw(high)
         if self.physical(first) < low:
@@ -91,7 +91,7 @@ class SpeedScale:
         low, high = self.raw_bounds(limits)
         if type(raw) is not int or not low <= raw <= high:
             raise ValueError(f"{self.group.upper()} speed {raw} outside speed limits "
-                             f"({low:,}–{high:,} raw). Choose a speed in the controls card.")
+                             f"({low:,}–{high:,} raw). Choose a speed on the axis tab.")
 
 
 def speed_scales(controller, calibrations, lift_counts_per_cm):

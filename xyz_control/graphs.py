@@ -9,6 +9,7 @@ from rapidpy_common.glass import style_glass_plot
 from rapidpy_common.plots import pg
 from rapidpy_common.safety_ui import LifecycleRunner
 from rapidpy_common.tokens import TOKENS
+from rapidpy_common.widgets import ContentComboBox
 
 from .station import AXES
 
@@ -134,14 +135,14 @@ class GraphCard(QtWidgets.QWidget):
         self._dialog = None
         self._writing = False
         self._dirty = True
-        self.window_size = QtWidgets.QComboBox()
+        self.window_size = ContentComboBox()
         self.window_size.setAccessibleName("Time window")
         for label, seconds in (("30 s", 30), ("2 min", 120), ("10 min", 600)):
             self.window_size.addItem(label, seconds)
-        self.metric = QtWidgets.QComboBox(self)
-        self.metric.setAccessibleName("Metric for all motors")
-        self.metric.addItems(TRACES.keys())
-        self.metric.setCurrentText("Position")
+        self.metric_combo = ContentComboBox(self)
+        self.metric_combo.setAccessibleName("Metric for all motors")
+        self.metric_combo.addItems(TRACES.keys())
+        self.metric_combo.setCurrentText("Position")
         self.pause = QtWidgets.QPushButton("Pause")
         self.pause.setCheckable(True)
         self.pause.toggled.connect(self._pause)
@@ -152,12 +153,21 @@ class GraphCard(QtWidgets.QWidget):
         self.export.setEnabled(False)
         for btn in (self.pause, self.export):
             btn.setObjectName("compactBtn")
-        self.header = (self.window_size, self.pause, self.auto, self.export)
+        self.selectors = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.selectors)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
         if name is None:
-            self.header = (self.metric, *self.header)
+            row.addWidget(self.metric_combo)
         else:
-            self.metric.hide()
-        layout = QtWidgets.QGridLayout(self)
+            self.metric_combo.hide()
+        row.addWidget(self.window_size)
+        self.header = (self.selectors, self.pause, self.auto, self.export)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        layout = QtWidgets.QGridLayout()
+        outer.addLayout(layout, 1)
         layout.setContentsMargins(10, 4, 10, 5)
         layout.setSpacing(3)
         self.traces = []
@@ -175,13 +185,29 @@ class GraphCard(QtWidgets.QWidget):
         self.note.setTextFormat(QtCore.Qt.PlainText)
         self.note.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         layout.addWidget(self.note, 5, 0, 1, 2)
-        for signal in (self.window_size.currentIndexChanged, self.metric.currentIndexChanged,
+        for signal in (self.window_size.currentIndexChanged, self.metric_combo.currentIndexChanged,
                        self.auto.toggled, self.history.valueChanged):
             signal.connect(self._changed)
         self.timer = QtCore.QTimer(self)
         self.timer.setTimerType(QtCore.Qt.PreciseTimer)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.redraw)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Keep the selectors readable when a divider leaves a narrow graph.
+        header = self.pause.parentWidget()
+        if header is None:
+            return
+        in_body = self.selectors.parentWidget() is self
+        narrow = self.width() < (610 if len(self.names) > 1 else 465)
+        if narrow != in_body:
+            if narrow:
+                self.layout().insertWidget(0, self.selectors, 0, QtCore.Qt.AlignCenter)
+            else:
+                row = header.layout()
+                row.insertWidget(row.indexOf(self.pause), self.selectors)
+            self.selectors.show()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -226,7 +252,7 @@ class GraphCard(QtWidgets.QWidget):
         self.traces[0].plot.setXRange(left, right, padding=0)
         for i, trace in enumerate(self.traces):
             name = self.names[i % len(self.names)]
-            fields = TRACES[self.metric.currentText() if len(self.names) > 1 else trace.title]
+            fields = TRACES[self.metric_combo.currentText() if len(self.names) > 1 else trace.title]
             trace.draw(self.visible_rows[name], fields, self._origin, (left + right) / 2,
                        self.auto.isChecked(), name in self.configured)
         self.export.setEnabled(not self._writing and any(self.visible_rows.values()))

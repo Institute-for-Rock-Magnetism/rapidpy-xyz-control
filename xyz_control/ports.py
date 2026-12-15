@@ -4,7 +4,7 @@ from serial.tools import list_ports
 
 from rapid_main.config import AppConfig, serial_port_key
 from rapidpy_common.tokens import TOKENS
-from rapidpy_common.widgets import GlassBanner
+from rapidpy_common.widgets import ContentComboBox, GlassBanner
 
 from .station import AXES, conflicts, rapid_map
 
@@ -27,7 +27,7 @@ class PortsDialog(QtWidgets.QDialog):
         form.setColumnStretch(1, 1)
         for row, name in enumerate(AXES, 1):
             label = name.upper()
-            combo = self.combos[name] = QtWidgets.QComboBox()
+            combo = self.combos[name] = ContentComboBox()
             combo.setAccessibleName(f"{label} COM port")
             address = self.addresses[name] = QtWidgets.QSpinBox()
             address.setRange(1, 254)

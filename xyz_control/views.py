@@ -174,7 +174,7 @@ class Cutaway(TwinCutawayWidget):
     cancel = QtCore.Signal()
 
     def __init__(self, presenter, station):
-        super().__init__(presenter)
+        super().__init__(presenter, show_vacuum=False)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumSize(196, 280)
         self.setToolTip("Drag the lift. Nudge with ↑ / ↓ or wheel. Enter commits, Esc cancels.")
