@@ -1,4 +1,5 @@
 """RapidPy XYZ Control — manual motion with RAPID's two instrument views."""
+import dataclasses
 from pathlib import Path
 import sys
 
@@ -307,10 +308,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tabs.addWidget(space)
             self.tab_bar.addTab(title)
 
-        add("overview", "Overview", [
-            CardSpec("axes", "Axes · encoder counts", self._axis_table(), ("left", 0), min_height=220),
-            console("overview"), graph(None),
-        ], columns=.43, left=.42)
+        overview = graph(None)
+        overview = dataclasses.replace(overview, title="All motors · encoder counts")
+        self._axis_readouts(self.graphs["all"])
+        # The console (hidden by default) is alone on the left, so the plot spans the tab.
+        add("overview", "Overview", [console("overview", row=0), overview], columns=.3)
         add("xy", "XY stage", [
             CardSpec("tray", "Tray", instrument("xy", self.tray), ("left", 0),
                      min_width=530, min_height=490, header_actions=(self.track_xy,)),
@@ -422,24 +424,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self._notice = message
         self.refresh()
 
-    def _axis_table(self):
-        body = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(body)
-        layout.setContentsMargins(6, 8, 6, 8)
-        layout.setSpacing(6)
-        grid = QtWidgets.QGridLayout()
-        for col, label in enumerate(("Axis", "Actual", "Target", "Reference", "Speed")):
-            grid.addWidget(QtWidgets.QLabel(label), 0, col)
+    def _axis_readouts(self, card):
+        """Actual, target, reference and speed per axis, under each axis's All motors trace."""
         self.rows = {}
-        for row, (key, title) in enumerate(zip(AXES, ("X", "Y", "Z · lift", "Turn")), 1):
-            cells = [QtWidgets.QLabel(value) for value in (title, "—", "—", "Not homed", "—")]
-            for col, cell in enumerate(cells):
-                grid.addWidget(cell, row, col)
-            self.rows[key] = cells[1:]
-        grid.setVerticalSpacing(14)
-        layout.addLayout(grid)
-        layout.addStretch(1)  # rows stay compact at the top of the card
-        return body
+        for i, key in enumerate(AXES):
+            box = QtWidgets.QWidget()
+            grid = QtWidgets.QGridLayout(box)
+            grid.setContentsMargins(0, 2, 0, 0)
+            grid.setHorizontalSpacing(6)
+            grid.setVerticalSpacing(0)
+            cells = [QtWidgets.QLabel(value) for value in ("—", "—", "Not homed", "—")]
+            for row, (name, cell) in enumerate(zip(("Actual", "Target"), cells)):
+                tag = QtWidgets.QLabel(name)
+                tag.setObjectName("tableHint")
+                grid.addWidget(tag, row, 0)
+                grid.addWidget(cell, row, 1)
+            for row, cell in enumerate(cells[2:], 2):
+                cell.setObjectName("tableHint")
+                grid.addWidget(cell, row, 0, 1, 2)
+            card.add_info(i, box)
+            self.rows[key] = cells
 
     def _sync_speeds(self):
         c = self.controller

@@ -37,10 +37,18 @@ def export_csv(path, visible):
 class Trace:
     def __init__(self, layout, row, title, master, color):
         self.label = QtWidgets.QLabel()
-        self.label.setFixedWidth(108)
         self.title = title
         self.color = color
-        layout.addWidget(self.label, row, 0)
+        # Side column: the trace label, plus any readouts a card adds (add_info).
+        self.side = QtWidgets.QWidget()
+        self.side.setFixedWidth(108)
+        side = self.side_layout = QtWidgets.QVBoxLayout(self.side)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(2)
+        side.addStretch(1)
+        side.addWidget(self.label)
+        side.addStretch(1)
+        layout.addWidget(self.side, row, 0)
         # Assemble the items before attaching them to a scene, avoiding
         # transient GraphicsView signal connections on PySide.
         plot_item = pg.PlotItem()
@@ -192,6 +200,12 @@ class GraphCard(QtWidgets.QWidget):
         self.timer.setTimerType(QtCore.Qt.PreciseTimer)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.redraw)
+
+    def add_info(self, index, widget, width=150):
+        """Show *widget* under trace *index*'s label (the side column widens to fit)."""
+        trace = self.traces[index]
+        trace.side_layout.insertWidget(trace.side_layout.count() - 1, widget)
+        trace.side.setFixedWidth(width)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
