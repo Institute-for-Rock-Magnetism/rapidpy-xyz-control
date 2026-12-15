@@ -910,18 +910,13 @@ def main() -> int:
     set_app_icon(app, "xyz_control_icon.png", assets)
     window = MainWindow()
     window.show()
-    from rapidpy_common.updates import add_update_button, update_config
-
-    # Check only: on the station the installer switches versions.
+    from rapidpy_common.updates import start_module_updates
     from . import __version__
 
-    window._updater = add_update_button(
-        window, update_config(app=APP_ID, app_name="RapidPy XYZ Control",
-                              repo="Institute-for-Rock-Magnetism/rapidpy-xyz-control"),
-        version=__version__,
+    window._updater = start_module_updates(
+        window, APP_ID, "RapidPy XYZ Control", __version__,
         busy_reason=lambda: ("Disconnect the motors before updating."
                              if window.controller.motors.bound else None),
     )
-    window._updater.start()
     return app.exec()
 
