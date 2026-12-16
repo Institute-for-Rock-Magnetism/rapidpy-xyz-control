@@ -224,7 +224,7 @@ class GuiRig(Rig):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
     def wait(self, predicate):
-        end = time.monotonic() + 6
+        end = time.monotonic() + 20  # four motors that never stop take 8 s to report
         while not predicate() and time.monotonic() < end:
             QtTest.QTest.qWait(10)
         self.assertTrue(predicate())
