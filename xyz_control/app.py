@@ -358,7 +358,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tabs.setCurrentWidget(self.workspaces[record["selected"]])
         self.console_button.setChecked(bool(record and record.get("console_visible") is True))
         self._show_consoles(self.console_button.isChecked())
-        layout_store.restore_window_geometry(self, record, (1260, 830))
+        layout_store.restore_window_geometry(self, record, (1260, 830), min_size=(1040, 560))
         self.tabs.currentChanged.connect(self._tab_changed)
 
     def _show_consoles(self, visible):
